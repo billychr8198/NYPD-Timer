@@ -1,0 +1,64 @@
+/* Self-hosted type. No external requests, so the site works offline and
+   nothing is fetched from a third party. Files come from the open-source
+   @fontsource packages (Oswald, Public Sans, IBM Plex Mono — all OFL). */
+
+@font-face{
+  font-family:'Oswald'; font-style:normal; font-weight:300; font-display:swap;
+  src:url('../fonts/oswald-latin-300-normal.woff2') format('woff2');
+}
+@font-face{
+  font-family:'Oswald'; font-style:normal; font-weight:400; font-display:swap;
+  src:url('../fonts/oswald-latin-400-normal.woff2') format('woff2');
+}
+@font-face{
+  font-family:'Oswald'; font-style:normal; font-weight:500; font-display:swap;
+  src:url('../fonts/oswald-latin-500-normal.woff2') format('woff2');
+}
+@font-face{
+  font-family:'Oswald'; font-style:normal; font-weight:600; font-display:swap;
+  src:url('../fonts/oswald-latin-600-normal.woff2') format('woff2');
+}
+@font-face{
+  font-family:'Oswald'; font-style:normal; font-weight:700; font-display:swap;
+  src:url('../fonts/oswald-latin-700-normal.woff2') format('woff2');
+}
+@font-face{
+  font-family:'Public Sans'; font-style:normal; font-weight:300; font-display:swap;
+  src:url('../fonts/public-sans-latin-300-normal.woff2') format('woff2');
+}
+@font-face{
+  font-family:'Public Sans'; font-style:normal; font-weight:400; font-display:swap;
+  src:url('../fonts/public-sans-latin-400-normal.woff2') format('woff2');
+}
+@font-face{
+  font-family:'Public Sans'; font-style:normal; font-weight:600; font-display:swap;
+  src:url('../fonts/public-sans-latin-600-normal.woff2') format('woff2');
+}
+@font-face{
+  font-family:'Public Sans'; font-style:normal; font-weight:800; font-display:swap;
+  src:url('../fonts/public-sans-latin-800-normal.woff2') format('woff2');
+}
+@font-face{
+  font-family:'Public Sans'; font-style:italic; font-weight:400; font-display:swap;
+  src:url('../fonts/public-sans-latin-400-italic.woff2') format('woff2');
+}
+@font-face{
+  font-family:'IBM Plex Mono'; font-style:normal; font-weight:300; font-display:swap;
+  src:url('../fonts/ibm-plex-mono-latin-300-normal.woff2') format('woff2');
+}
+@font-face{
+  font-family:'IBM Plex Mono'; font-style:normal; font-weight:400; font-display:swap;
+  src:url('../fonts/ibm-plex-mono-latin-400-normal.woff2') format('woff2');
+}
+@font-face{
+  font-family:'IBM Plex Mono'; font-style:normal; font-weight:500; font-display:swap;
+  src:url('../fonts/ibm-plex-mono-latin-500-normal.woff2') format('woff2');
+}
+@font-face{
+  font-family:'IBM Plex Mono'; font-style:normal; font-weight:600; font-display:swap;
+  src:url('../fonts/ibm-plex-mono-latin-600-normal.woff2') format('woff2');
+}
+@font-face{
+  font-family:'IBM Plex Mono'; font-style:normal; font-weight:700; font-display:swap;
+  src:url('../fonts/ibm-plex-mono-latin-700-normal.woff2') format('woff2');
+}
