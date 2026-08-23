@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Precinct 60 — Your Tour of Duty</title>
+<meta name="description" content="A 60/10/40 pomodoro study timer with an NYPD beat. Work an hour, close a case, and bring New York City to its safest.">
+<meta name="theme-color" content="#00003c">
+<link rel="icon" href="assets/img/favicon.png" type="image/png">
+<link rel="apple-touch-icon" href="assets/img/favicon.png">
+<link rel="preload" as="font" type="font/woff2" href="assets/fonts/oswald-latin-600-normal.woff2" crossorigin>
+<link rel="preload" as="font" type="font/woff2" href="assets/fonts/public-sans-latin-400-normal.woff2" crossorigin>
+<link rel="preload" as="font" type="font/woff2" href="assets/fonts/ibm-plex-mono-latin-300-normal.woff2" crossorigin>
+<link rel="stylesheet" href="assets/css/fonts.css">
+<link rel="stylesheet" href="assets/css/style.css">
+</head>
+<body data-mode="patrol">
+
+<!-- ============ radio dispatch ticker ============ -->
+<div class="dispatch" aria-hidden="true">
+  <div class="dispatch__inner">
+    <span class="dispatch__live"><i></i>10-4 DISPATCH</span>
+    <div class="dispatch__scroll"><div class="dispatch__track" id="tickerTrack"></div></div>
+  </div>
+</div>
+
+<!-- ============ light bar (pulses on active patrol) ============ -->
+<div class="lightbar" id="lightbar" aria-hidden="true"><span></span><span></span></div>
+
+<!-- ============ masthead ============ -->
+<header class="mast">
+  <a class="brand" href="#" data-go="duty">
+    <img src="assets/img/nypd-patch.png" alt="New York City Police Department patch" class="brand__patch">
+    <span class="brand__text">
+      <strong>PRECINCT&nbsp;60</strong>
+      <em>Your tour of duty starts now</em>
+    </span>
+  </a>
+
+  <nav class="nav" id="nav" aria-label="Sections">
+    <button class="nav__btn is-on" data-go="duty"><span>Roll Call</span></button>
+    <button class="nav__btn" data-go="cases"><span>Case Files</span></button>
+    <button class="nav__btn" data-go="map"><span>Patrol Map</span></button>
+    <button class="nav__btn" data-go="academy"><span>Academy</span></button>
+    <button class="nav__btn" data-go="compstat"><span>CompStat</span></button>
+  </nav>
+
+  <div class="mast__right">
+    <div class="shieldno" id="shieldNo" title="Your current rank and shield number">
+      <span class="shieldno__rank" id="rankLabel">Recruit</span>
+      <span class="shieldno__num">Shield <b id="shieldDigits">0000</b></span>
+    </div>
+    <button class="iconbtn" id="btnSound" title="Mute or unmute sounds" aria-label="Mute or unmute sounds">
+      <svg viewBox="0 0 24 24" class="ico-on"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16.5 8.5a5 5 0 010 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M19 6a8.5 8.5 0 010 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      <svg viewBox="0 0 24 24" class="ico-off"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M17 9l5 6M22 9l-5 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    </button>
+    <button class="iconbtn" id="btnSettings" title="Timer settings" aria-label="Timer settings">
+      <svg viewBox="0 0 24 24"><path d="M12 8.5A3.5 3.5 0 1012 15.5 3.5 3.5 0 0012 8.5zm8.9 3.5c0-.5 0-1-.1-1.5l2-1.5-2-3.4-2.3 1a8 8 0 00-2.6-1.5l-.3-2.5h-4l-.3 2.5a8 8 0 00-2.6 1.5l-2.3-1-2 3.4 2 1.5a9 9 0 000 3l-2 1.5 2 3.4 2.3-1a8 8 0 002.6 1.5l.3 2.5h4l.3-2.5a8 8 0 002.6-1.5l2.3 1 2-3.4-2-1.5c.1-.5.1-1 .1-1.5z"/></svg>
+    </button>
+    <button class="iconbtn nav__toggle" id="btnMenu" aria-label="Open menu"><svg viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></button>
+  </div>
+</header>
+
+<main>
+
+<!-- ==================== ROLL CALL (timer) ==================== -->
+<section class="view is-on" id="view-duty">
+  <div class="duty">
+
+    <div class="duty__main">
+      <!-- ---------- the timer ---------- -->
+      <div class="clockcard" id="clockCard">
+        <div class="clockcard__tabs" role="tablist" aria-label="Timer mode">
+          <button class="mtab is-on" data-mode="patrol" role="tab" aria-selected="true">
+            <b>Patrol</b><i id="tabLenPatrol">60 min</i>
+          </button>
+          <button class="mtab" data-mode="coffee" role="tab" aria-selected="false">
+            <b>Coffee Run</b><i id="tabLenCoffee">10 min</i>
+          </button>
+          <button class="mtab" data-mode="tour" role="tab" aria-selected="false">
+            <b>End of Tour</b><i id="tabLenTour">40 min</i>
+          </button>
+        </div>
+
+        <div class="clockcard__body">
+          <div class="post" id="postLine">Post assignment loading…</div>
+
+          <div class="clock" id="clockDigits" role="timer" aria-live="off">60:00</div>
+
+          <div class="ring">
+            <div class="ring__fill" id="ringFill"></div>
+            <div class="ring__ticks"></div>
+          </div>
+
+          <button class="gobtn" id="btnGo"><span id="goLabel">Start shift</span></button>
+
+          <div class="clockrow">
+            <button class="ghostbtn" id="btnSkip" title="Finish this block early and move on">Skip ahead</button>
+            <span class="clockrow__count">Shift <b id="cycleNum">1</b> of <b id="cycleTotal">4</b> &middot; <b id="doneToday">0</b> done today</span>
+            <button class="ghostbtn" id="btnReset" title="Reset the current block">Reset</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- ---------- memo book ---------- -->
+      <div class="memo">
+        <div class="memo__head">
+          <h2>Memo Book</h2>
+          <div class="memo__tools">
+            <span class="memo__est" id="memoEst">0 / 0 shifts</span>
+            <button class="ghostbtn sm" id="btnClearDone">Clear finished</button>
+          </div>
+        </div>
+        <ul class="memo__list" id="memoList"></ul>
+        <form class="memo__add" id="memoForm">
+          <input id="memoInput" type="text" maxlength="90" placeholder="What are you working on? e.g. Revise chapter 4" aria-label="New assignment">
+          <div class="memo__addrow">
+            <label>Shifts needed
+              <input id="memoEstIn" type="number" min="1" max="20" value="1" inputmode="numeric">
+            </label>
+            <button type="submit" class="solidbtn">Add assignment</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- ---------- mascot ---------- -->
+    <aside class="buddy">
+      <div class="buddy__bubble" id="buddyBubble">
+        <p id="buddyText">Morning. I'm Officer Nakajima — I'll be riding with you today. Hit <b>Start shift</b> when you're ready.</p>
+        <button class="buddy__more" id="buddyMore" aria-label="Another word from Officer Nakajima">Say something else</button>
+      </div>
+      <img src="assets/img/mascot.png" alt="Officer Nakajima, a friendly NYPD officer giving a thumbs up" class="buddy__img" id="buddyImg">
+      <div class="buddy__name">Officer Nakajima <i>Your partner on this tour</i></div>
+    </aside>
+  </div>
+
+  <!-- ---------- city status ---------- -->
+  <div class="status">
+    <div class="status__head">
+      <h2>City Status Board</h2>
+      <p>Every full hour you focus, one real case from NYPD history gets closed — and the city gets better.</p>
+    </div>
+
+    <div class="gauges" id="gauges"></div>
+
+    <div class="statusbar">
+      <div class="statusbar__label">
+        <span>Cases closed</span>
+        <b><span id="casesDone">0</span> / 50</b>
+      </div>
+      <div class="statusbar__track"><div class="statusbar__fill" id="caseFill"></div></div>
+      <div class="statusbar__foot">
+        <span id="hoursLine">0h 0m on the job</span>
+        <span id="nextCaseLine">45 min to the next case file</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ---------- daily / weekly ---------- -->
+  <div class="progress">
+    <div class="panel">
+      <div class="panel__head"><h3>Today</h3><span id="todayVerdict" class="pill">Not started</span></div>
+      <div class="donut" id="donutWrap">
+        <svg viewBox="0 0 120 120" class="donut__svg">
+          <circle cx="60" cy="60" r="52" class="donut__bg"/>
+          <circle cx="60" cy="60" r="52" class="donut__fg" id="donutFg"/>
+        </svg>
+        <div class="donut__mid"><b id="donutVal">0h</b><i>of <span id="donutGoal">2h</span> goal</i></div>
+      </div>
+      <ul class="minilist">
+        <li><span>Shifts finished</span><b id="tShifts">0</b></li>
+        <li><span>Focus time</span><b id="tFocus">0m</b></li>
+        <li><span>Day streak</span><b id="tStreak">0</b></li>
+      </ul>
+    </div>
+
+    <div class="panel panel--wide">
+      <div class="panel__head"><h3>This week</h3><span class="pill" id="weekTotal">0h 0m</span></div>
+      <div class="bars" id="weekBars"></div>
+      <p class="panel__note" id="weekNote">Your last seven days. Bars fill up as you put hours in.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== CASE FILES ==================== -->
+<section class="view" id="view-cases">
+  <div class="pagehead">
+    <div>
+      <span class="eyebrow">Records Division</span>
+      <h1>The Case File Room</h1>
+      <p>Fifty real cases from NYPD history, 1841 to today. One folder unseals for every hour you focus. Tap any open folder to read the full file.</p>
+    </div>
+    <div class="pagehead__stat"><b id="casesUnlockedNum">0</b><i>files unsealed</i></div>
+  </div>
+
+  <div class="notice">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l9 16H3l9-16z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M12 10v4M12 16.5v.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    <p><b>A note before you read.</b> These are true cases. Some involve violence, and a few are upsetting. They're here because they're history worth understanding — but take them at your own pace, and skip any file you'd rather not read.</p>
+  </div>
+
+  <div class="filters" id="caseFilters">
+    <input type="search" id="caseSearch" placeholder="Search cases, years, or categories…" aria-label="Search case files">
+    <div class="chips" id="eraChips"></div>
+  </div>
+
+  <div class="cases" id="caseGrid"></div>
+</section>
+
+<!-- ==================== PATROL MAP ==================== -->
+<section class="view" id="view-map">
+  <div class="pagehead">
+    <div>
+      <span class="eyebrow">Patrol Services Bureau</span>
+      <h1>The Precinct Map</h1>
+      <p>All 78 NYPD precincts across the five boroughs. Tap any shape on the map — or any name in the list — to read what that corner of the city is actually like.</p>
+    </div>
+    <div class="pagehead__stat"><b>78</b><i>commands</i></div>
+  </div>
+
+  <div class="maplayout">
+    <div class="mapbox">
+      <div class="mapbox__tools">
+        <div class="boroswitch" id="boroSwitch"></div>
+        <button class="ghostbtn sm" id="btnMapReset">Reset view</button>
+      </div>
+      <div class="mapbox__stage" id="mapStage">
+        <div class="mapbox__hint">Drag to pan &middot; scroll or pinch to zoom</div>
+      </div>
+      <div class="mapbox__legend">
+        <span><i class="sw sw--base"></i>Precinct</span>
+        <span><i class="sw sw--post"></i>Tonight's post</span>
+        <span><i class="sw sw--sel"></i>Selected</span>
+      </div>
+    </div>
+
+    <aside class="mappanel">
+      <input type="search" id="precSearch" placeholder="Find a precinct or neighborhood…" aria-label="Search precincts">
+      <div class="mappanel__scroll" id="precList"></div>
+    </aside>
+  </div>
+
+  <div class="precdetail" id="precDetail" hidden></div>
+</section>
+
+<!-- ==================== ACADEMY ==================== -->
+<section class="view" id="view-academy">
+  <div class="pagehead">
+    <div>
+      <span class="eyebrow">Training Bureau</span>
+      <h1>The Academy</h1>
+      <p>How to use this app, how the 60/10/40 method works, and a shelf of NYPD videos worth watching on your breaks. No experience needed.</p>
+    </div>
+  </div>
+
+  <div class="acadtabs" id="acadTabs">
+    <button class="acadtab is-on" data-acad="start">Getting started</button>
+    <button class="acadtab" data-acad="method">The 60/10/40 method</button>
+    <button class="acadtab" data-acad="tips">Staying on track</button>
+    <button class="acadtab" data-acad="video">Video room</button>
+    <button class="acadtab" data-acad="faq">Questions</button>
+  </div>
+
+  <!-- getting started -->
+  <div class="acadpane is-on" id="acad-start">
+    <div class="welcome">
+      <img src="assets/img/mascot.png" alt="Officer Nakajima" class="welcome__img">
+      <div>
+        <h2>Welcome aboard. Here's the whole thing in five steps.</h2>
+        <p class="lede">You don't need to read anything else to start. Really — press Start and go. But if you like knowing how things work, here it is.</p>
+      </div>
+    </div>
+
+    <ol class="steps">
+      <li><b>Write down what you're doing.</b><p>Go to Roll Call and add a line to your Memo Book, like "Read chapter 4" or "Finish the slides." Guess how many hours it'll take. Guessing wrong is fine — everybody does.</p></li>
+      <li><b>Press Start shift.</b><p>The clock runs for 60 minutes. That's one <em>patrol</em>. Put your phone face down and work on that one thing. If your mind wanders, just come back. That's the whole skill.</p></li>
+      <li><b>Take the break when the alarm sounds.</b><p>You'll hear a radio tone. Stand up, get water, look out a window for 10 minutes. Breaks aren't a reward for working — they're part of the work. Skipping them is how people burn out by Wednesday.</p></li>
+      <li><b>Every hour closes a case.</b><p>Finish a patrol and a real case file from NYPD history unseals in the Case File Room. Read it on your break if you like. It's a small, genuine thing to look forward to.</p></li>
+      <li><b>Get to 50 hours.</b><p>Fifty hours, fifty cases, and the city hits its safest point on record. Your rank climbs the whole way. There's no losing here — you can only move forward.</p></li>
+    </ol>
+
+    <div class="cardrow">
+      <div class="minicard"><h4>Nothing to sign up for</h4><p>No account, no email, no password. Your progress is saved in your own browser on this device. Clearing your browser data clears your progress, so don't do that if you want to keep it.</p></div>
+      <div class="minicard"><h4>It keeps time properly</h4><p>You can switch tabs, minimise the window, or go make tea. The clock reads the real time on your device instead of counting frames, so it stays accurate and the alarm still sounds.</p></div>
+      <div class="minicard"><h4>Change any of it</h4><p>Sixty minutes too long? Open the gear icon at the top right and set the numbers to whatever suits you. Twenty-five and five is the classic. It's your tour.</p></div>
+    </div>
+  </div>
+
+  <!-- method -->
+  <div class="acadpane" id="acad-method">
+    <h2>Why 60, 10 and 40?</h2>
+    <p class="lede">The pomodoro method — work in blocks, rest in between — was invented in the 1980s by a student named Francesco Cirillo using a tomato-shaped kitchen timer. This app runs a longer version of it, built for deep work rather than quick chores.</p>
+
+    <div class="method">
+      <div class="method__card method__card--a">
+        <span class="method__num">60</span>
+        <h3>Patrol</h3>
+        <p>A full hour on one task. Long enough to get properly into something difficult — reading, writing, coding, revising. Short enough that your brain believes you'll be free soon.</p>
+      </div>
+      <div class="method__card method__card--b">
+        <span class="method__num">10</span>
+        <h3>Coffee Run</h3>
+        <p>Ten minutes off. Move your body, drink something, rest your eyes. Try not to open social media — it looks like rest but leaves your attention just as tired.</p>
+      </div>
+      <div class="method__card method__card--c">
+        <span class="method__num">40</span>
+        <h3>End of Tour</h3>
+        <p>After four patrols, a proper 40-minute break. Eat, walk, nap, call someone. This is the one people skip and the one that matters most.</p>
+      </div>
+    </div>
+
+    <h3>What one full tour looks like</h3>
+    <div class="tourline">
+      <span class="tl tl--w">60</span><span class="tl tl--s">10</span>
+      <span class="tl tl--w">60</span><span class="tl tl--s">10</span>
+      <span class="tl tl--w">60</span><span class="tl tl--s">10</span>
+      <span class="tl tl--w">60</span><span class="tl tl--l">40</span>
+    </div>
+    <p class="fineprint">Four hours of focused work and 70 minutes of rest — about five hours from start to finish. Two of these in a day is a very good day. One is still a good day.</p>
+
+    <h3>The honest version</h3>
+    <p>An hour is a long time to concentrate, and you will not be laser-focused for all sixty minutes. Nobody is. The point isn't perfect attention — it's that you stayed in the chair, on the task, and didn't let a five-second distraction turn into forty minutes of scrolling. If you drift, notice it and come back. Coming back <em>is</em> the practice.</p>
+    <p>If sixty minutes feels like too much right now, set it to 25. A finished 25-minute block beats an abandoned 60-minute one every single time. You can move it up later.</p>
+  </div>
+
+  <!-- tips -->
+  <div class="acadpane" id="acad-tips">
+    <h2>Staying on track</h2>
+    <p class="lede">Things that genuinely help, in plain language.</p>
+    <div class="tipgrid">
+      <div class="tip"><span class="tip__code">10-1</span><h4>Pick one thing before you start</h4><p>"Study" is not a task. "Read pages 40 to 60 and write five bullet points" is a task. Vague goals are the number one reason a session falls apart.</p></div>
+      <div class="tip"><span class="tip__code">10-2</span><h4>Put the phone in another room</h4><p>Not face down. Another room. Willpower is a limited resource and there's no reason to spend it fighting a device you can simply walk away from.</p></div>
+      <div class="tip"><span class="tip__code">10-3</span><h4>Keep a scrap of paper nearby</h4><p>When a stray thought shows up — an email to send, a thing to Google — write it on the paper and keep working. Deal with the list on your break.</p></div>
+      <div class="tip"><span class="tip__code">10-4</span><h4>Start badly on purpose</h4><p>If you can't get going, agree to do five terrible minutes. Starting is the hard part; five minutes in, you're usually fine. This works far more often than it should.</p></div>
+      <div class="tip"><span class="tip__code">10-5</span><h4>Actually take the break</h4><p>"I'm on a roll, I'll skip it" feels great at hour two and terrible at hour four. Rest is what lets you come back tomorrow.</p></div>
+      <div class="tip"><span class="tip__code">10-6</span><h4>A missed day is just a missed day</h4><p>Streaks are motivating right up until you break one and quit entirely. If you miss a day, start again the next. The hours already banked don't go anywhere.</p></div>
+      <div class="tip"><span class="tip__code">10-7</span><h4>Same time, same place</h4><p>Decide when tomorrow's first shift starts before you go to bed. A decision made in advance costs almost nothing; a decision made at 9am costs a lot.</p></div>
+      <div class="tip"><span class="tip__code">10-8</span><h4>Finish mid-thought</h4><p>Stop while you still know what comes next. Leaving an easy first move waiting for you makes starting tomorrow far less painful.</p></div>
+    </div>
+
+    <div class="callout">
+      <img src="assets/img/mascot.png" alt="">
+      <p><b>From Officer Nakajima:</b> Nobody gets to fifty hours in a week, and nobody's supposed to. An hour a day gets you there in under two months. Show up, close a case, go live your life. See you tomorrow.</p>
+    </div>
+  </div>
+
+  <!-- videos -->
+  <div class="acadpane" id="acad-video">
+    <h2>The Video Room</h2>
+    <p class="lede">Nine videos about the department, its training and its public-safety advice. Good company for a long break. Nothing plays until you press it, and they're loaded through YouTube's no-cookie player.</p>
+    <div class="videos" id="videoGrid"></div>
+  </div>
+
+  <!-- faq -->
+  <div class="acadpane" id="acad-faq">
+    <h2>Questions people ask</h2>
+    <div class="faq" id="faqList"></div>
+  </div>
+</section>
+
+<!-- ==================== COMPSTAT ==================== -->
+<section class="view" id="view-compstat">
+  <div class="pagehead">
+    <div>
+      <span class="eyebrow">Office of Management Analysis</span>
+      <h1>CompStat</h1>
+      <p>The real NYPD has run a weekly numbers meeting called CompStat since 1994. This is yours — every hour you've put in, and what it did for the city.</p>
+    </div>
+    <div class="pagehead__stat"><b id="csHours">0h</b><i>total on duty</i></div>
+  </div>
+
+  <div class="csgrid" id="csKpis"></div>
+
+  <div class="panel panel--full">
+    <div class="panel__head"><h3>Last 14 days</h3><span class="pill" id="cs14">0h</span></div>
+    <div class="bars bars--tall" id="bars14"></div>
+  </div>
+
+  <div class="csrow">
+    <div class="panel">
+      <div class="panel__head"><h3>Rank progression</h3></div>
+      <ol class="ranks" id="rankList"></ol>
+    </div>
+    <div class="panel">
+      <div class="panel__head"><h3>Commendations</h3></div>
+      <div class="medals" id="medalGrid"></div>
+    </div>
+  </div>
+
+  <div class="panel panel--full">
+    <div class="panel__head"><h3>Activity log</h3><button class="ghostbtn sm" id="btnExport">Download my data</button></div>
+    <div class="logwrap"><table class="log"><thead><tr><th>When</th><th>Block</th><th>Length</th><th>Result</th></tr></thead><tbody id="logBody"></tbody></table></div>
+    <p class="panel__note" id="logNote">Your fifty most recent blocks.</p>
+  </div>
+</section>
+
+</main>
+
+<footer class="foot">
+  <img src="assets/img/nypd-patch.svg" alt="" class="foot__patch">
+  <div>
+    <p><b>Precinct 60</b> — a study timer with a New York accent. Built for focus, not for filing reports.</p>
+    <p class="foot__fine">Case histories and precinct guides are educational summaries. The NYPD patch is the property of the City of New York and is used here for a personal, non-commercial project. Not affiliated with, endorsed by, or connected to the New York City Police Department.</p>
+  </div>
+</footer>
+
+<!-- ==================== SETTINGS DRAWER ==================== -->
+<div class="scrim" id="scrim" hidden></div>
+<aside class="drawer" id="drawer" hidden aria-label="Settings">
+  <div class="drawer__head">
+    <h2>Settings</h2>
+    <button class="iconbtn" id="btnCloseDrawer" aria-label="Close settings"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></button>
+  </div>
+
+  <div class="drawer__body">
+    <section class="dsec">
+      <h3>Block lengths</h3>
+      <p class="dsec__note">All in minutes. Change these any time — a running block keeps its original length until it finishes.</p>
+
+      <div class="stepper" data-key="patrol">
+        <label>Patrol <i>focused work</i></label>
+        <div class="stepper__ctl">
+          <button type="button" data-step="-5" aria-label="Decrease by 5">−</button>
+          <input type="number" id="setPatrol" min="1" max="180" inputmode="numeric">
+          <button type="button" data-step="5" aria-label="Increase by 5">+</button>
+        </div>
+      </div>
+
+      <div class="stepper" data-key="coffee">
+        <label>Coffee Run <i>short break</i></label>
+        <div class="stepper__ctl">
+          <button type="button" data-step="-1" aria-label="Decrease by 1">−</button>
+          <input type="number" id="setCoffee" min="1" max="60" inputmode="numeric">
+          <button type="button" data-step="1" aria-label="Increase by 1">+</button>
+        </div>
+      </div>
+
+      <div class="stepper" data-key="tour">
+        <label>End of Tour <i>long break</i></label>
+        <div class="stepper__ctl">
+          <button type="button" data-step="-5" aria-label="Decrease by 5">−</button>
+          <input type="number" id="setTour" min="1" max="120" inputmode="numeric">
+          <button type="button" data-step="5" aria-label="Increase by 5">+</button>
+        </div>
+      </div>
+
+      <div class="stepper" data-key="cycle">
+        <label>Long break after <i>how many patrols</i></label>
+        <div class="stepper__ctl">
+          <button type="button" data-step="-1" aria-label="Decrease by 1">−</button>
+          <input type="number" id="setCycle" min="1" max="12" inputmode="numeric">
+          <button type="button" data-step="1" aria-label="Increase by 1">+</button>
+        </div>
+      </div>
+
+      <div class="presets">
+        <span>Quick presets</span>
+        <div>
+          <button class="chip" data-preset="60,10,40,4">60 / 10 / 40</button>
+          <button class="chip" data-preset="50,10,30,3">50 / 10 / 30</button>
+          <button class="chip" data-preset="25,5,20,4">25 / 5 / 20</button>
+          <button class="chip" data-preset="90,15,45,2">90 / 15 / 45</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="dsec">
+      <h3>Automatic start</h3>
+      <label class="switch"><input type="checkbox" id="setAutoBreak"><span class="switch__ui"></span><span class="switch__lbl">Start breaks on their own<i>The break clock begins the moment a patrol ends</i></span></label>
+      <label class="switch"><input type="checkbox" id="setAutoWork"><span class="switch__ui"></span><span class="switch__lbl">Start patrols on their own<i>The next patrol begins the moment a break ends</i></span></label>
+    </section>
+
+    <section class="dsec">
+      <h3>Sound and alerts</h3>
+      <label class="switch"><input type="checkbox" id="setSound" checked><span class="switch__ui"></span><span class="switch__lbl">Play the alarm<i>A radio tone when a block finishes</i></span></label>
+      <div class="slider">
+        <label for="setVol">Volume <b id="volVal">80%</b></label>
+        <input type="range" id="setVol" min="0" max="100" step="5">
+      </div>
+      <div class="slider">
+        <label for="setRepeat">Alarm repeats <b id="repVal">2×</b></label>
+        <input type="range" id="setRepeat" min="1" max="5" step="1">
+      </div>
+      <button class="ghostbtn" id="btnTestSound">Test the alarm</button>
+      <label class="switch"><input type="checkbox" id="setNotify"><span class="switch__ui"></span><span class="switch__lbl">Desktop notifications<i>A pop-up when a block ends, even in another tab</i></span></label>
+      <p class="dsec__note" id="notifyNote"></p>
+    </section>
+
+    <section class="dsec">
+      <h3>Your day</h3>
+      <div class="stepper" data-key="goal">
+        <label>Daily goal <i>hours of focus</i></label>
+        <div class="stepper__ctl">
+          <button type="button" data-step="-1" aria-label="Decrease by 1">−</button>
+          <input type="number" id="setGoal" min="1" max="16" inputmode="numeric">
+          <button type="button" data-step="1" aria-label="Increase by 1">+</button>
+        </div>
+      </div>
+      <label class="switch"><input type="checkbox" id="setMotion"><span class="switch__ui"></span><span class="switch__lbl">Reduce motion<i>Turns off the light bar and big animations</i></span></label>
+    </section>
+
+    <section class="dsec dsec--danger">
+      <h3>Danger zone</h3>
+      <p class="dsec__note">This wipes every hour, case and rank on this device. It cannot be undone.</p>
+      <button class="dangerbtn" id="btnWipe">Reset all progress</button>
+    </section>
+  </div>
+</aside>
+
+<!-- ==================== MODALS ==================== -->
+<div class="modal" id="caseModal" hidden role="dialog" aria-modal="true" aria-label="Case file">
+  <div class="modal__box" id="caseModalBox"></div>
+</div>
+
+<div class="modal modal--win" id="winModal" hidden role="dialog" aria-modal="true" aria-label="City secured">
+  <div class="modal__box" id="winBox"></div>
+</div>
+
+<div class="toaster" id="toaster" aria-live="polite"></div>
+
+<script src="assets/js/data-cases.js"></script>
+<script src="assets/js/data-map.js"></script>
+<script src="assets/js/data-content.js"></script>
+<script src="assets/js/app.js"></script>
+</body>
+</html>
