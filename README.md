@@ -7,8 +7,25 @@ Every hour you focus opens a true story from NYPD history and lights one of the
 - **Hours 1 to 50, Case Files:** fifty landmark cases.
 - **Hours 51 to 84, The Finest:** special units, people who changed the NYPD, icons and gear, and the big days.
 
-No account, no server, no tracking. Progress is saved in the browser
-(`localStorage`, key `precinct60.v3`, the same key as version one).
+No tracking. Progress is saved in the browser (`localStorage`, key
+`precinct60-v4`). Hours from older versions move over by themselves.
+
+## Together with The Magic of America
+
+This timer also runs inside the Timer page of
+[The Magic of America](https://billychr8198.github.io/magicamerica/), next to
+Oranje Uurwerk. There you choose which timer you want.
+
+- A finished patrol goes on the planner's calendar, under a task if you choose one.
+- "General" keeps a patrol in your 84 hours here, but does not count it in the planner.
+- Finishing all 84 hours pays 168 gems in the planner, once.
+- One account opens all three sites. Without an account they still work together
+  in the same browser.
+
+Accounts use the Firebase project of The Magic of America. Hours are kept in
+`precinct60/{uid}`. `firestore.rules` here is a copy of the file in the
+`magicamerica` repository. Publish that one in the Firebase console (Firestore
+Database, Rules), otherwise this timer cannot save to accounts.
 
 ## Files
 
@@ -16,6 +33,9 @@ No account, no server, no tracking. Progress is saved in the browser
 index.html                 all five pages
 assets/css/style.css       design
 assets/js/app.js           timer, unlocks, skyline, map, settings
+assets/js/link.js          the planner: tasks, calendar, account window
+assets/js/cloud.js         saving to the account
+assets/js/firebase-*.js    Firebase settings and library
 assets/js/data-cases.js    files 1 to 50
 assets/js/data-finest.js   files 51 to 84
 assets/js/data-content.js  videos, questions, ranks, ribbons, mascot lines
@@ -24,17 +44,16 @@ assets/img/finest/         file-NN.webp (large) and file-NN-s.webp (card)
 assets/img/cases/          case-NN.jpg (large) and thumb/case-NN.webp (card)
 ```
 
-After changing a CSS or JS file, raise the number in `?v=84` in `index.html`
+After changing a CSS or JS file, raise the number in `?v=85` in `index.html`
 so that returning visitors get the new version.
 
-## Adding the two missing photos
+## Photos of files 67 and 68
 
-Files 67 (Jack Maple) and 68 (Benjamin Ward) show a nameplate, because their
-photo sources ask for a licence or permission before publishing.
-Once you have permission:
-
-1. Add `file-67.webp` and `file-67-s.webp` (or 68) to `assets/img/finest/`.
-2. In `data-finest.js`, remove `photo:false` from that file and add a `credit`.
+The photo of Jack Maple (67) is from Getty Images, and the photo of Benjamin
+Ward (68) is from the Lloyd Sealy Library. Both sources ask for a licence or
+permission before publishing. To show a nameplate instead, add
+`photo:false, plate:'MAPLE'` or `photo:false, plate:'WARD'` to that file in
+`data-finest.js` and delete its two images from `assets/img/finest/`.
 
 ## Run it on your computer
 

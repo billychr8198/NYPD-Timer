@@ -6,8 +6,9 @@
 
 const $  = (s, r) => (r || document).querySelector(s);
 const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
-const KEY = 'precinct60.v3';          // same key as version one, so progress carries over
 const GOAL = 84, HALF = 50;
+const embed = new URLSearchParams(location.search).has('embed') && top !== window;   // shown inside The Magic of America
+if(embed) document.documentElement.classList.add('embed');
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const pad = n => String(n).padStart(2,'0');
 
@@ -31,35 +32,137 @@ const picture = (f, cls, big) => f.img
   ? `<img class="${cls}" src="${big ? f.img : f.thumb}" alt="" ${big ? '' : 'loading="lazy"'}>`
   : `<div class="${cls} plate"><b>${esc(f.plate)}</b></div>`;
 
-/* ---------- state ---------- */
+/* ---------- state ----------
+   Every patrol is one record in the log, and the hours are the sum of the records. Two devices can then never
+   overwrite each other, and one patrol on two devices counts once. The Magic of America reads the same records.
+     seg: start and end times (ms)   f: finished to the end   g: general focus, not counted in The Magic of America
+     k, kd: the task there and its day   x: name   c, p: category and course there   u: last change            */
+const KEY = 'precinct60-v4', ACCT = 'precinct60-account', OLD = 'precinct60.v3', MIN = 60000, HOUR = 36e5;
+const MODE = { focus:'patrol', short:'coffee', long:'tour' };          // name in the records : name on the page
 const DEFAULTS = { patrol:60, coffee:10, tour:40, cycle:4, autoBreak:false, autoWork:false, sound:true, vol:80, repeat:2, notify:false, goal:2, noMotion:false, muted:false };
-let S = { v:3, settings:Object.assign({}, DEFAULTS), totalMin:0, sessions:[], tasks:[], activeTask:null, cycle:0, readCases:[], visited:[], seenWin:false, seen84:false, ch2:false, post:null, timer:null };
-let wiping = false, saveT = null;
+const LIMITS = { patrol:[1,180], coffee:[1,60], tour:[1,120], cycle:[1,12], vol:[0,100], repeat:[1,5], goal:[1,16] };
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const uid = () => 'p6_' + Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-5) + 'n';
+const ls = k => { try { return localStorage.getItem(k); } catch(e){ return null; } };
+const put = (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); return true; } catch(e){ return false; } };
+const jsonOf = t => { try { return JSON.parse(t); } catch(e){ return null; } };
+let acct = jsonOf(ls(ACCT)), wiping = false, saveT = null;
+const slot = () => acct ? `${KEY}-u-${acct.uid}` : KEY;
 
-function load(){
-  try{
-    const d = JSON.parse(localStorage.getItem(KEY) || 'null');
-    if(!d) return;
-    S = Object.assign(S, d);
-    S.settings = Object.assign({}, DEFAULTS, d.settings || {});
-  }catch(e){ console.warn('Could not read saved progress', e); }
+const dayKey = (t = Date.now()) => { const d = new Date(t); return d.getFullYear() + '-' + pad(d.getMonth()+1) + '-' + pad(d.getDate()); };
+const segMs = g => { let m = 0; for(let i = 0; i+1 < g.length; i += 2) m += Math.max(0, g[i+1] - g[i]); return m; };
+const text = (v, n) => String(v == null ? '' : v).slice(0, n);
+const cleanSegs = g => { const o = []; if(Array.isArray(g)) for(let i = 0; i+1 < g.length && o.length < 400; i += 2) if(+g[i] > 0 && +g[i+1] >= +g[i]) o.push(+g[i], +g[i+1]); return o; };
+const cleanDays = d => { const o = {}; for(const [k, v] of Object.entries(d || {})) if(/^\d{4}-\d\d-\d\d$/.test(k) && v) o[k] = { ms:Math.max(0, +v.ms || 0), n:Math.max(0, +v.n || 0) }; return o; };
+const cleanLink = l => l && typeof l === 'object' ? { g:!!l.g, k:text(l.k,24), kd:text(l.kd,10), x:text(l.x,300), c:text(l.c,24), p:text(l.p,24) } : null;
+const cleanEntry = e => ({ id:text(e.id,40), ep:+e.ep || 0, seg:cleanSegs(e.seg), f:!!e.f, ...cleanLink(e), u:+e.u || 1 });
+const freshProgress = () => ({ epoch:Date.now(), base:{ ms:0, n:0, days:{}, u:0 }, cycle:0, celebrated:0, half:false, finale:false, doneAt:0, read:[], visited:[], focusMs:0, sessions:0, days:{} });
+const freshTimer = (mode, st) => ({ id:uid(), mode:mode || 'focus', durationMs:(st || DEFAULTS)[MODE[mode || 'focus']]*MIN, running:false, startedAt:0, elapsedBefore:0, segs:[], at:Date.now() });
+const freshState = () => ({ v:4, settings:{ ...DEFAULTS }, settingsAt:0, progress:freshProgress(), timer:freshTimer(), tasks:[], activeTaskId:null, tasksAt:0, log:{}, out:{}, link:null, linkAt:0, last:0, breaks:[], post:null });
+
+function recount(st){
+  const P = st.progress, days = cleanDays(P.base.days); let ms = P.base.ms, n = P.base.n;
+  const add = (k, m, c) => { const d = days[k] || (days[k] = { ms:0, n:0 }); d.ms += m; d.n += c; };
+  for(const e of Object.values(st.log)){
+    if(e.ep !== P.epoch) continue;
+    ms += segMs(e.seg); n++;
+    for(let i = 0; i+1 < e.seg.length; i += 2){ let a = e.seg[i]; const b = e.seg[i+1]; while(a < b){ const m = new Date(a); m.setHours(24,0,0,0); const z = Math.min(b, +m); add(dayKey(a), z - a, 0); a = z; } }
+    if(e.seg.length) add(dayKey(e.seg[e.seg.length-1] - 1), 0, 1);
+  }
+  P.focusMs = ms; P.sessions = n; P.days = days; return st;
 }
-function persist(){
-  if(wiping) return;
-  S.timer = { mode:T.mode, running:T.running, endsAt:T.endsAt, remainMs:T.remainMs, planMs:T.planMs };
-  try{ localStorage.setItem(KEY, JSON.stringify(S)); }catch(e){ console.warn('Could not save progress', e); }
+function sanitize(o){
+  const s = freshState(); if(!o || typeof o !== 'object') return s;
+  for(const k in DEFAULTS) if(o.settings && k in o.settings) s.settings[k] = typeof DEFAULTS[k] === 'boolean' ? !!o.settings[k] : clamp(Math.round(isFinite(+o.settings[k]) ? +o.settings[k] : DEFAULTS[k]), ...LIMITS[k]);
+  s.settingsAt = +o.settingsAt || 0;
+  if(o.progress){
+    const p = o.progress, q = s.progress, b = p.base || {};
+    q.epoch = p.epoch === 0 ? 0 : +p.epoch || q.epoch; q.cycle = Math.max(0, +p.cycle || 0); q.celebrated = clamp(+p.celebrated || 0, 0, GOAL); q.half = !!p.half; q.finale = !!p.finale; q.doneAt = Math.max(0, +p.doneAt || 0);
+    q.base = { ms:Math.max(0, +b.ms || 0), n:Math.max(0, +b.n || 0), days:cleanDays(b.days), u:+b.u || 0 };
+    q.read = Array.from(new Set((p.read || []).map(Number))).filter(n => n >= 1 && n <= GOAL); q.visited = Array.from(new Set((p.visited || []).map(v => text(v, 4))));
+  }
+  const t = o.timer;
+  if(t && MODE[t.mode]){ s.timer = { id:text(t.id, 40) || uid(), mode:t.mode, durationMs:clamp(+t.durationMs || 0, MIN, 180*MIN), running:!!t.running && +t.startedAt > 0, startedAt:+t.startedAt || 0, elapsedBefore:Math.max(0, +t.elapsedBefore || 0), segs:cleanSegs(t.segs), at:+t.at || 0 }; }
+  else s.timer = freshTimer('focus', s.settings);
+  if(Array.isArray(o.tasks)) s.tasks = o.tasks.filter(t => t && t.title).slice(0, 200).map(t => ({ id:text(t.id, 40) || uid(), title:text(t.title, 200), est:clamp(+t.est || 1, 1, 50), act:clamp(+t.act || 0, 0, 999), done:!!t.done }));
+  s.activeTaskId = o.activeTaskId == null ? null : String(o.activeTaskId); s.tasksAt = +o.tasksAt || 0;
+  for(const e of Object.values(o.log || {})) if(e && e.id) s.log[e.id] = cleanEntry(e);
+  for(const k in o.out || {}) if(s.log[k]) s.out[k] = 1;
+  s.link = cleanLink(o.link); s.linkAt = +o.linkAt || 0; s.last = +o.last || 0; s.post = o.post ? String(o.post) : null;
+  s.breaks = (Array.isArray(o.breaks) ? o.breaks : []).slice(-200).map(b => ({ t:+b.t || 0, m:+b.m || 0, k:b.k === 'long' ? 'long' : 'short' }));
+  return recount(s);
 }
-function save(){ clearTimeout(saveT); saveT = setTimeout(persist, 200); }
+/* Puts two versions together: another tab or another device. No focus can get lost or count twice. */
+function merge(mine, other){
+  if(!other) return mine;
+  const cp = v => JSON.parse(JSON.stringify(v)), o = cp(mine), a = o.progress, b = other.progress;
+  for(const e of Object.values(other.log)){ const m = o.log[e.id]; if(!m || e.u > m.u || (e.u === m.u && segMs(e.seg) > segMs(m.seg))) o.log[e.id] = cp(e); }
+  for(const k in other.out || {}) o.out[k] = 1;
+  if(b.epoch > a.epoch){ o.progress = cp(b); o.timer = cp(other.timer); }
+  else if(b.epoch === a.epoch){
+    if((b.base.u || 0) > (a.base.u || 0) || ((b.base.u || 0) === (a.base.u || 0) && b.base.ms > a.base.ms)) a.base = cp(b.base);
+    a.cycle = Math.max(a.cycle, b.cycle); a.celebrated = Math.max(a.celebrated, b.celebrated); a.half = a.half || b.half; a.finale = a.finale || b.finale;
+    a.doneAt = a.doneAt && b.doneAt ? Math.min(a.doneAt, b.doneAt) : a.doneAt || b.doneAt;
+    a.read = Array.from(new Set(a.read.concat(b.read))).sort((x, y) => x - y); a.visited = Array.from(new Set(a.visited.concat(b.visited))).sort();
+    if((other.timer.at || 0) > (o.timer.at || 0)) o.timer = cp(other.timer);
+  }
+  if((other.settingsAt || 0) > (o.settingsAt || 0)){ o.settings = { ...other.settings }; o.settingsAt = other.settingsAt; }
+  if((other.tasksAt || 0) > (o.tasksAt || 0)){ o.tasks = cp(other.tasks); o.activeTaskId = other.activeTaskId; o.tasksAt = other.tasksAt; }
+  if((other.linkAt || 0) > (o.linkAt || 0)){ o.link = cp(other.link); o.linkAt = other.linkAt; }
+  if((other.breaks || []).length > o.breaks.length) o.breaks = cp(other.breaks);
+  o.last = Math.max(o.last || 0, other.last || 0);
+  return recount(o);
+}
+const parse = raw => { const o = raw ? jsonOf(raw) : null; return o ? sanitize(o) : null; };
+
+/* Hours from the versions before accounts. Each old patrol becomes a record, and what has no record goes into the base. */
+function migrate(){
+  const d = jsonOf(ls(OLD)); if(!d) return null;
+  const s = freshState(), P = s.progress; let sum = 0;
+  Object.keys(DEFAULTS).forEach(k => { if(d.settings && k in d.settings) s.settings[k] = d.settings[k]; });
+  (d.sessions || []).forEach((q, i) => {
+    if(q.k !== 'patrol'){ s.breaks.push({ t:q.t, m:q.m, k:q.k === 'tour' ? 'long' : 'short' }); return; }
+    const e = cleanEntry({ id:`p6_old${(+q.t).toString(36)}_${i}n`, ep:P.epoch, seg:[q.t - q.m*MIN, q.t], f:true, u:1 }); if(!e.seg.length) return;
+    s.log[e.id] = e; s.out[e.id] = 1; sum += q.m;
+  });
+  P.base.ms = Math.max(0, (+d.totalMin || 0) - sum)*MIN;
+  P.cycle = +d.cycle || 0; P.celebrated = Math.min(GOAL, Math.floor((+d.totalMin || 0)/60)); P.half = !!d.seenWin; P.finale = !!d.seen84; if(P.finale) P.doneAt = Date.now();
+  P.read = d.readCases || []; P.visited = d.visited || []; s.post = d.post || null;
+  s.tasks = (d.tasks || []).map(t => ({ id:String(t.id), title:t.txt, est:t.est, act:t.done_p || 0, done:!!t.done })); s.activeTaskId = d.activeTask == null ? null : String(d.activeTask);
+  const t = d.timer;
+  if(t && t.planMs){
+    const mode = Object.keys(MODE).find(k => MODE[k] === t.mode) || 'focus', left = t.running ? t.endsAt - Date.now() : t.remainMs;
+    if(t.running && t.endsAt) s.timer = { id:uid(), mode, durationMs:t.planMs, running:true, startedAt:t.endsAt - t.planMs, elapsedBefore:0, segs:[], at:Date.now() };
+    else if(left > 0 && left < t.planMs) s.timer = { id:uid(), mode, durationMs:t.planMs, running:false, startedAt:0, elapsedBefore:t.planMs - left, segs:[], at:Date.now() };
+    else s.timer = freshTimer(mode, s.settings);
+  }
+  const out = sanitize(s); out.fromOld = !d.ch2 && P.celebrated > HALF;
+  if(put(KEY, JSON.stringify(out))){ put(OLD + '-backup', ls(OLD)); put(OLD, null); }
+  return out;
+}
+let S = parse(ls(slot())) || (acct ? null : migrate()) || freshState();
+const hello = !!S.fromOld; delete S.fromOld;
+
+const say_ = (k, d) => dispatchEvent(new CustomEvent(k, { detail:d }));
+function flush(){
+  clearTimeout(saveT); if(wiping) return;
+  const o = parse(ls(slot())); if(o) S = merge(S, o);
+  if(!put(slot(), JSON.stringify(S)) && !flush.told){ flush.told = true; toast('Not saved', 'This browser does not let the site save. Your hours will be gone when you close it.'); }
+  say_('p6-save');
+}
+function save(now){ clearTimeout(saveT); if(now) return flush(); saveT = setTimeout(flush, 120); }
+/* A change is always newer than the one it replaces, also when the clock of another device runs ahead. */
+const touch = k => { if(k === 'timer') S.timer.at = Math.max(Date.now(), S.timer.at + 1); else S[k + 'At'] = Math.max(Date.now(), S[k + 'At'] + 1); };
 
 /* ---------- numbers ---------- */
-const hours = () => S.totalMin / 60;
-const open_ = () => Math.min(GOAL, Math.floor(S.totalMin / 60));
-const rankFor = h => RANKS.reduce((r, x) => h + 1e-9 >= x.at ? x : r, RANKS[0]);
-const dayKey = t => { const d = new Date(t); return d.getFullYear() + '-' + pad(d.getMonth()+1) + '-' + pad(d.getDate()); };
-const patrols = () => S.sessions.filter(s => s.k === 'patrol');
-const minsOn = k => patrols().reduce((a, s) => a + (dayKey(s.t) === k ? s.m : 0), 0);
-const shiftsOn = k => patrols().filter(s => dayKey(s.t) === k).length;
-const dayset = () => new Set(patrols().map(s => dayKey(s.t)));
+const mins_ = () => Math.floor(S.progress.focusMs/MIN + 1e-6);
+const hours = () => S.progress.focusMs/HOUR;
+const open_ = () => Math.min(GOAL, Math.floor(hours() + 1e-6));
+const rankFor = h => RANKS.reduce((r, x) => h + 1e-6 >= x.at ? x : r, RANKS[0]);
+const patrols = () => Object.values(S.log).filter(e => e.ep === S.progress.epoch && e.seg.length);
+const minsOn = k => S.progress.days[k] ? Math.floor(S.progress.days[k].ms/MIN + 1e-6) : 0;
+const shiftsOn = k => S.progress.days[k] ? S.progress.days[k].n : 0;
+const dayset = () => new Set(Object.keys(S.progress.days).filter(k => S.progress.days[k].n));
 function streak(){
   const days = dayset(), p = new Date(); p.setHours(12,0,0,0);
   if(!days.has(dayKey(p))) p.setDate(p.getDate()-1);
@@ -68,11 +171,7 @@ function streak(){
 }
 function bestStreak(){
   let best = 0, run = 0, prev = null;
-  Array.from(dayset()).sort().forEach(k => {
-    const d = new Date(k + 'T12:00:00');
-    run = prev && Math.round((d - prev)/864e5) === 1 ? run + 1 : 1;
-    prev = d; best = Math.max(best, run);
-  });
+  Array.from(dayset()).sort().forEach(k => { const d = new Date(k + 'T12:00:00'); run = prev && Math.round((d - prev)/864e5) === 1 ? run + 1 : 1; prev = d; best = Math.max(best, run); });
   return best;
 }
 const fmt = m => { m = Math.round(m); const h = Math.floor(m/60), r = m % 60; return h ? (r ? `${h}h ${r}m` : `${h}h`) : `${r}m`; };
@@ -88,7 +187,7 @@ function last(n){
    The alarm is placed on the audio timeline when the clock starts, so it can
    ring while the tab is hidden. It is placed again whenever the tab wakes up. */
 const Snd = {
-  ctx:null, buf:{}, want:null, queue:[], startAt:null,
+  ctx:null, buf:{}, want:null, queue:[], startAt:null, held:null, release:null,
   files:{ shift:'shift-complete', brk:'break-complete', unlock:'case-unlock', rank:'rank-up', win:'city-secured', click:'ui-click' },
   init(){
     if(this.ctx) return;
@@ -112,106 +211,122 @@ const Snd = {
     if(this.ctx && this.buf[key] && this.ctx.state === 'running') return this.node(key, this.ctx.currentTime, mul || 1);
     const a = new Audio(`assets/audio/${this.files[key]}.mp3`); a.volume = Math.min(1, this.vol()*(mul || 1)); a.play().catch(() => {});
   },
-  schedule(key, endsAt){ this.want = { key, endsAt }; this.arm(); },
+  schedule(key, endsAt, id){ this.want = { key, endsAt, id }; this.arm(); },
+  /* Several windows can show the same timer. The one that holds the lock rings, the others stay quiet. */
+  own(id, yes){
+    if(this.held === id || !(navigator.locks && navigator.locks.request)) return yes();
+    navigator.locks.request('precinct60-ring-' + id, { ifAvailable:true }, l => { if(!l) return; this.letGo(); this.held = id; yes(); return new Promise(r => this.release = r); }).catch(yes);
+  },
+  letGo(){ if(this.release) this.release(); this.release = null; this.held = null; },
   arm(){
     if(!this.want || this.ringing()) return;
     this.clear();
     const { key, endsAt } = this.want, wait = (endsAt - Date.now())/1000;
     if(wait <= 0 || !S.settings.sound || this.vol() <= 0 || !this.ctx || !this.buf[key] || this.ctx.state !== 'running') return;
-    this.startAt = this.ctx.currentTime + wait;
-    for(let i = 0; i < S.settings.repeat; i++) this.queue.push(this.node(key, this.startAt + i*(this.buf[key].duration + .5), 1));
+    const w = this.want;
+    this.own(w.id, () => {
+      const s = (endsAt - Date.now())/1000; if(this.want !== w || s <= 0) return;
+      this.clear(); this.startAt = this.ctx.currentTime + s;
+      for(let i = 0; i < S.settings.repeat; i++) this.queue.push(this.node(key, this.startAt + i*(this.buf[key].duration + .5), 1));
+    });
   },
   ringing(){ return this.startAt != null && this.ctx && this.ctx.state === 'running' && this.ctx.currentTime >= this.startAt - .3; },
   clear(){ this.queue.forEach(n => { try{ n.stop(); }catch(e){} }); this.queue = []; this.startAt = null; },
-  cancel(){ this.want = null; this.clear(); },
-  finish(key){                                   // called when the time is up
-    const already = this.ringing(); this.want = null;
+  cancel(){ this.want = null; this.clear(); this.letGo(); },
+  finish(key, id){                                   // called when the time is up
+    const already = this.ringing(); this.want = null; setTimeout(() => { if(this.held === id) this.letGo(); }, 8000);
     if(already){ this.queue = []; this.startAt = null; return; }   // it is ringing on its own, let it finish
     this.clear();
-    if(S.settings.sound) for(let i = 0; i < S.settings.repeat; i++) setTimeout(() => this.play(key), i*3000);
+    if(S.settings.sound) this.own(id, () => { for(let i = 0; i < S.settings.repeat; i++) setTimeout(() => this.play(key), i*3000); });
   }
 };
 
 /* ---------- timer ---------- */
-const T = { mode:'patrol', running:false, endsAt:null, remainMs:0, planMs:0 };
 let worker = null;
 try{
   worker = new Worker(URL.createObjectURL(new Blob(['let h;onmessage=e=>{clearInterval(h);if(e.data)h=setInterval(()=>postMessage(1),250)}'], { type:'text/javascript' })));
   worker.onmessage = tick;
 }catch(e){}
-const drive = on => worker && worker.postMessage(on);
-const left = () => T.running ? Math.max(0, T.endsAt - Date.now()) : T.remainMs;
-
-function setMode(m){
-  T.mode = m; T.running = false; T.endsAt = null; T.planMs = T.remainMs = S.settings[m]*60000;
-  drive(false); paintMode(); paintClock(); save();
+if(navigator.locks && navigator.locks.request) navigator.locks.request('precinct60-open', { mode:'shared' }, () => new Promise(() => {})).catch(() => {});   // tells The Magic of America that a timer window is open
+const isPatrol = () => S.timer.mode === 'focus';
+const elapsed = (t = S.timer, now = Date.now()) => Math.min(t.durationMs, t.elapsedBefore + (t.running ? Math.max(0, now - t.startedAt) : 0));
+const left = () => S.timer.durationMs - elapsed();
+const endsAt = (t = S.timer) => t.startedAt + t.durationMs - t.elapsedBefore;
+function drive(){                                  // sound and ticking follow the state, also when another window changed it
+  const t = S.timer; if(worker) worker.postMessage(t.running);
+  if(!t.running) return Snd.cancel();
+  const w = Snd.want; if(!w || w.id !== t.id || Math.abs(w.endsAt - endsAt(t)) > 500) Snd.schedule(t.mode === 'focus' ? 'shift' : 'brk', endsAt(t), t.id);
 }
+/* The start and end times of this round so far */
+function roundSegs(t = S.timer, end = Date.now()){
+  const g = t.segs.slice(); if(t.running) g.push(t.startedAt, Math.max(t.startedAt, Math.min(end, endsAt(t))));
+  const miss = elapsed(t, end) - segMs(g); if(miss > 1000){ const f = g.length ? g[0] : end; g.unshift(f - miss, f); }
+  return g;
+}
+function bank(end, finished){
+  const t = S.timer, seg = roundSegs(t, end), had = S.log[t.id], L = S.link || {}, own = S.tasks.find(x => x.id === S.activeTaskId && !x.done);
+  if(segMs(seg) < MIN - 500 || (had && segMs(had.seg) >= segMs(seg))) return null;
+  const e = cleanEntry({ g:false, k:'', kd:'', c:'', p:'', ...L, x:L.x || (own ? own.title : ''), id:t.id, ep:S.progress.epoch, seg, f:finished, u:Date.now() });
+  S.log[e.id] = e; S.out[e.id] = 1; if(L.g){ S.link = { ...L, g:false }; touch('link'); }
+  recount(S); return e;
+}
+function editRound(id, patch){ const e = S.log[id]; if(!e) return; S.log[id] = cleanEntry({ ...e, ...patch, u:Math.max(Date.now(), e.u + 1) }); S.out[id] = 1; save(true); }
+
+function setMode(m){ const at = S.timer.at; S.timer = freshTimer(m, S.settings); S.timer.at = Math.max(Date.now(), at + 1); drive(); paintMode(); paintClock(); save(); }
 function start(quiet){
-  if(T.remainMs <= 0) T.remainMs = T.planMs;
-  T.endsAt = Date.now() + T.remainMs; T.running = true;
-  Snd.wake(); Snd.schedule(T.mode === 'patrol' ? 'shift' : 'brk', T.endsAt); drive(true);
-  if(!quiet){ if(T.mode === 'patrol' && T.remainMs === T.planMs) newPost(); say(T.mode === 'patrol' ? 'running' : 'break'); }
-  paintMode(); paintClock(); save();
+  const t = S.timer; if(t.running) return;
+  if(left() <= 0){ setMode(t.mode); return start(quiet); }
+  const fresh = !t.elapsedBefore; t.running = true; t.startedAt = Date.now(); touch('timer');
+  Snd.wake(); drive(); if(!quiet){ if(isPatrol() && fresh) newPost(); say(isPatrol() ? 'running' : 'break'); }
+  paintMode(); paintClock(); save(true);
 }
 function pause(){
-  if(!T.running) return;
-  T.remainMs = left(); T.running = false; T.endsAt = null;
-  drive(false); Snd.cancel(); paintMode(); paintClock(); save();
+  const t = S.timer; if(!t.running) return;
+  t.segs = roundSegs(t); t.elapsedBefore = elapsed(t); t.running = false; t.startedAt = 0; touch('timer');
+  drive(); paintMode(); paintClock(); save(true);
 }
-function reset(){ Snd.cancel(); setMode(T.mode); }
-function tick(){ if(!T.running) return; if(Date.now() >= T.endsAt) finish(); else paintClock(); }
-
-function finish(o){
-  o = o || {};
-  const mode = T.mode, when = o.skip ? Date.now() : (T.endsAt || Date.now());
-  const mins = Math.floor((o.skip ? o.spent : T.planMs)/60000 + .01);
-  if(o.skip) Snd.cancel(); else if(o.away) Snd.cancel(); else Snd.finish(mode === 'patrol' ? 'shift' : 'brk');
-
-  const before = open_(), rank0 = rankFor(hours()).name;
-  if(mins > 0){
-    S.sessions.push({ t:when, m:mins, k:mode });
-    if(S.sessions.length > 2000) S.sessions = S.sessions.slice(-2000);
-    if(mode === 'patrol'){
-      S.totalMin += mins; S.cycle++;
-      const t = S.tasks.find(x => x.id === S.activeTask);
-      if(t){ t.done_p = (t.done_p || 0) + 1; if(t.done_p >= t.est){ t.done = true; S.activeTask = null; } }
-    }
+function tick(){
+  const t = S.timer; if(!t.running) return;
+  if(Date.now() < endsAt(t)) return paintClock();
+  const o = parse(ls(slot())); if(o){ S = merge(S, o); if(S.timer.id !== t.id || !S.timer.running) return afterStateChange(); }   // another window was first
+  finish();
+}
+function finish(skip){
+  const t = S.timer, patrol = t.mode === 'focus', when = skip ? Date.now() : endsAt(t), fresh = Date.now() - when < MIN;
+  if(skip || !fresh) Snd.cancel(); else Snd.finish(patrol ? 'shift' : 'brk', t.id);
+  const known = !!S.log[t.id], e = patrol ? bank(when, !skip) : null, mins = e ? Math.floor(segMs(e.seg)/MIN + .01) : Math.floor(elapsed(t, when)/MIN + .01);
+  if(e && !known){
+    S.progress.cycle++;
+    const k = S.tasks.find(x => x.id === S.activeTaskId); if(k){ k.act++; if(k.act >= k.est){ k.done = true; S.activeTaskId = null; } touch('tasks'); }
   }
-  const next = mode !== 'patrol' ? 'patrol' : (mins > 0 && S.cycle % S.settings.cycle === 0 ? 'tour' : 'coffee');
-  setMode(next);
-  const now = open_(), rank1 = rankFor(hours()).name;
-  paintAll(now > before ? now : null);
-
-  if(mode === 'patrol' && mins > 0){
-    cheer(); say('done');
-    if(now >= GOAL && !S.seen84){ S.seen84 = S.seenWin = true; milestone(GOAL); }
-    else if(now >= HALF && before < HALF && !S.seenWin){ S.seenWin = true; milestone(HALF); }
-    else if(now > before) reveal(now);
-    else toast('Patrol finished', `${plural(mins, 'minute')} added. ${next === 'tour' ? 'Take the long break, you have earned it.' : `Take ${S.settings.coffee} minutes off.`}`);
-    if(rank1 !== rank0) setTimeout(() => { Snd.play('rank', .7); toast('Promotion', `You are now ${rank1}.`); }, 2600);
-  }else if(mode !== 'patrol'){ say('idle'); if(!o.skip) toast('Break over', 'Ready for the next patrol?'); }
-
-  if(!o.skip && !o.away) notify(mode, mins);
-  persist();
-  if((next === 'patrol' ? S.settings.autoWork : S.settings.autoBreak) && !o.away) setTimeout(() => { if(!T.running && T.mode === next && T.remainMs === T.planMs) start(); }, 1200);
-}
-
-function restore(){
-  const t = S.timer;
-  if(!t || !DEFAULTS[t.mode] || !t.planMs) return setMode('patrol');
-  T.mode = t.mode; T.planMs = t.planMs;
-  if(t.running && t.endsAt){
-    const r = t.endsAt - Date.now();
-    if(r > 0){ T.remainMs = r; return start(true); }
-    if(r > -12*36e5){ T.endsAt = t.endsAt; return finish({ away:true }); }
-    return setMode(t.mode);
+  if(!patrol && mins > 0) S.breaks = S.breaks.concat({ t:when, m:mins, k:t.mode }).slice(-200);
+  const next = !patrol ? 'focus' : e && S.progress.cycle % S.settings.cycle === 0 ? 'long' : 'short';
+  setMode(next); if(!fresh) S.timer.at = Math.max(when, t.at) + 1; const nid = S.timer.id;                      // a newer round on another device stays on top
+  save(true); const news = checkUnlocks(); if(!news) paintAll();
+  if(e){
+    if(document.body.dataset.view === 'duty') cheer(); say('done'); say_('p6-round', e.id);
+    if(!news && !window.P60.linked()) toast('Patrol finished', `${plural(mins, 'minute')} added. ${next === 'long' ? 'Take the long break, you have earned it.' : `Take ${S.settings.coffee} minutes off.`}`);
+  }else if(!patrol){ say('idle'); if(!skip) toast('Break over', 'Ready for the next patrol?'); }
+  if(!skip && fresh){
+    notify(patrol, mins);
+    if(next === 'focus' ? S.settings.autoWork : S.settings.autoBreak) setTimeout(() => { if(S.timer.id === nid && !S.timer.running) start(); }, 1200);
   }
-  if(t.remainMs > 0 && t.remainMs < t.planMs){ T.remainMs = t.remainMs; paintMode(); paintClock(); }
-  else setMode(t.mode);
 }
-function notify(mode, mins){
+/* New files, the two milestones and promotions. Also runs when hours arrive from another device. */
+function checkUnlocks(){
+  const P = S.progress, o = open_(), was = P.celebrated; if(o <= was && !(o >= GOAL && !P.finale)) return false;
+  const r0 = rankFor(was).name, r1 = rankFor(o).name; P.celebrated = Math.max(was, o); paintAll(o);
+  if(o >= GOAL && !P.finale){ P.finale = P.half = true; P.doneAt = P.doneAt || Date.now(); milestone(GOAL); }
+  else if(o >= HALF && !P.half){ P.half = true; milestone(HALF); }
+  else reveal(o);
+  if(r0 !== r1) setTimeout(() => { Snd.play('rank', .7); toast('Promotion', `You are now ${r1}.`); }, 2600);
+  save(true); return true;
+}
+/* Another tab, another device or another account: show what is true now */
+function afterStateChange(){ drive(); lastText = ''; applySettings(); paintMode(); paintClock(); paintAll(); }
+function notify(patrol, mins){
   if(!S.settings.notify || !('Notification' in window) || Notification.permission !== 'granted') return;
-  try{ new Notification(mode === 'patrol' ? 'Patrol finished' : 'Break over', { body:mode === 'patrol' ? `${plural(mins,'minute')} added. Time for a break.` : 'Ready for the next patrol?', icon:'assets/img/app-icon.png', tag:'precinct60' }); }catch(e){}
+  try{ new Notification(patrol ? 'Patrol finished' : 'Break over', { body:patrol ? `${plural(mins,'minute')} added. Time for a break.` : 'Ready for the next patrol?', icon:'assets/img/app-icon.png', tag:'precinct60' }); }catch(e){}
 }
 
 /* ---------- skyline: 84 windows, one per hour ---------- */
@@ -271,36 +386,36 @@ function silhouettes(){
 /* ---------- painting ---------- */
 let lastText = '';
 function paintMode(){
-  document.body.dataset.mode = T.mode; document.body.classList.toggle('is-running', T.running);
-  $$('.mtab').forEach(b => { const on = b.dataset.mode === T.mode; b.classList.toggle('is-on', on); b.setAttribute('aria-selected', on); });
+  document.body.dataset.mode = MODE[S.timer.mode]; document.body.classList.toggle('is-running', S.timer.running);
+  $$('.mtab').forEach(b => { const on = b.dataset.mode === MODE[S.timer.mode]; b.classList.toggle('is-on', on); b.setAttribute('aria-selected', on); });
 }
 function paintClock(){
-  const ms = left(), txt = clockText(ms), fresh = !T.running && T.remainMs >= T.planMs;
-  $('#scene').style.setProperty('--p', T.planMs ? Math.min(1, 1 - ms/T.planMs).toFixed(4) : 0);
-  $('#goLabel').textContent = T.running ? 'Pause' : !fresh ? 'Continue' : T.mode === 'patrol' ? 'Start patrol' : 'Start break';
-  document.title = fresh ? 'Precinct 60: Study hard, light up New York' : `${txt} ${T.mode === 'patrol' ? 'Patrol' : 'Break'} | Precinct 60`;
+  const ms = left(), txt = clockText(ms), t = S.timer, fresh = !t.running && !t.elapsedBefore;
+  $('#scene').style.setProperty('--p', Math.min(1, 1 - ms/t.durationMs).toFixed(4));
+  $('#goLabel').textContent = t.running ? 'Pause' : !fresh ? 'Continue' : isPatrol() ? 'Start patrol' : 'Start break';
+  document.title = fresh ? 'Precinct 60: Study hard, light up New York' : `${txt} ${isPatrol() ? 'Patrol' : 'Break'} | Precinct 60`;
   if(txt === lastText) return; lastText = txt;
   const c = $('#clockDigits'); c.classList.toggle('is-long', txt.length > 5);
   c.innerHTML = txt.split('').map(x => `<span${x === ':' ? ' class="c"' : ''}>${x}</span>`).join('');
 }
 function paintMeta(){
   $('#tabLenPatrol').textContent = S.settings.patrol; $('#tabLenCoffee').textContent = S.settings.coffee; $('#tabLenTour').textContent = S.settings.tour;
-  $('#cycleNum').textContent = S.cycle % S.settings.cycle + 1; $('#cycleTotal').textContent = S.settings.cycle;
+  $('#cycleNum').textContent = S.progress.cycle % S.settings.cycle + 1; $('#cycleTotal').textContent = S.settings.cycle;
 }
 function newPost(){ const p = PRECINCTS[Math.floor(Math.random()*PRECINCTS.length)]; S.post = p.code; paintPost(); if(mapReady) paintMap(); }
 function paintPost(){ const p = PRECINCTS.find(x => x.code === S.post); $('#postLine').textContent = p ? `Your post: ${p.name}, ${p.boro}` : ''; }
 
 const WORDS = [[84,'the best in the world'],[67,'the pride of America'],[50,'safe and proud'],[36,'standing tall'],[24,'getting stronger'],[10,'waking up'],[1,'starting to trust you'],[0,'waiting for you']];
 function paintCity(){
-  const o = open_(), p = Math.min(1, hours()/GOAL), next = 60 - S.totalMin % 60;
+  const o = open_(), p = Math.min(1, hours()/GOAL), next = 60 - mins_() % 60;
   $('#gauges').innerHTML = GAUGES.map(g => {
     const v = g.from + (g.to - g.from)*p, t = g.comma ? Math.round(v).toLocaleString('en-US') : v.toFixed(g.dp);
     return `<div class="g"><b>${g.prefix || ''}${t}${g.suffix ? `<small>${g.suffix}</small>` : ''}</b><span>${g.label}</span></div>`;
   }).join('');
   $('#cityWord').textContent = WORDS.find(w => o >= w[0])[1];
-  $('#casesDone').textContent = o; $('#caseFill').style.width = p*100 + '%'; $('#hoursLine').textContent = fmt(S.totalMin) + ' on the job';
+  $('#casesDone').textContent = o; $('#caseFill').style.width = p*100 + '%'; $('#hoursLine').textContent = fmt(mins_()) + ' on the job';
   $('#nextCaseLine').textContent = o >= GOAL ? 'Every window is lit' : `${next} min to file ${o + 1}`;
-  const r = rankFor(hours()); $('#rankLabel').textContent = r.name; $('#shieldDigits').textContent = r.shield; $('#csHours').textContent = fmt(S.totalMin);
+  const r = rankFor(hours()); $('#rankLabel').textContent = r.name; $('#shieldDigits').textContent = r.shield; $('#csHours').textContent = fmt(mins_());
   $('#chCases').textContent = `${Math.min(o, HALF)} of 50 open`; $('#chFinest').textContent = `${Math.max(0, o - HALF)} of 34 open`;
 
   const f = o < GOAL ? fileBy(o + 1) : null, l = o ? fileBy(o) : null;
@@ -321,12 +436,12 @@ function paintProgress(){
   $('#weekNote').textContent = wk ? `About ${fmt(wk/7)} a day. White bars are days when you reached your goal.` : 'One patrol today puts the first bar on the board.';
 }
 function paintMemo(){
-  $('#memoList').innerHTML = S.tasks.map(t => `<li class="task ${t.done ? 'is-done' : ''} ${S.activeTask === t.id ? 'is-active' : ''}" data-id="${Number(t.id)}">
+  $('#memoList').innerHTML = S.tasks.map(t => `<li class="task ${t.done ? 'is-done' : ''} ${S.activeTaskId === t.id ? 'is-active' : ''}" data-id="${esc(t.id)}">
     <button class="task__chk" data-act="done" aria-label="${t.done ? 'Mark as not finished' : 'Mark as finished'}"><svg viewBox="0 0 24 24"><path d="M4 12l6 6L20 5"/></svg></button>
-    <span class="task__txt">${esc(t.txt)}</span><span class="task__n">${Number(t.done_p) || 0} of ${plural(Number(t.est) || 1, 'patrol')}</span>
-    <button class="task__go" data-act="focus">${S.activeTask === t.id ? 'Working on it' : 'Work on this'}</button>
+    <span class="task__txt">${esc(t.title)}</span><span class="task__n">${Number(t.act) || 0} of ${plural(Number(t.est) || 1, 'patrol')}</span>
+    <button class="task__go" data-act="focus">${S.activeTaskId === t.id ? 'Working on it' : 'Work on this'}</button>
     <button class="task__del" data-act="del" aria-label="Delete task"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></li>`).join('');
-  $('#memoEst').textContent = `${S.tasks.reduce((a, t) => a + (Number(t.done_p) || 0), 0)} of ${plural(S.tasks.reduce((a, t) => a + (Number(t.est) || 0), 0), 'patrol')}`;
+  $('#memoEst').textContent = `${S.tasks.reduce((a, t) => a + (Number(t.act) || 0), 0)} of ${plural(S.tasks.reduce((a, t) => a + (Number(t.est) || 0), 0), 'patrol')}`;
   $('#btnClearDone').hidden = !S.tasks.some(t => t.done);
 }
 function paintAll(fresh){
@@ -338,9 +453,10 @@ function paintAll(fresh){
 let mood = 'idle';
 function say(m){ mood = m || mood; const p = BUDDY[mood], cur = $('#buddyText').textContent; let t; do{ t = p[Math.floor(Math.random()*p.length)]; }while(t === cur && p.length > 1); $('#buddyText').textContent = t; }
 function cheer(){ const i = $('#buddyImg'); i.classList.remove('is-cheer'); void i.offsetWidth; i.classList.add('is-cheer'); }
-function toast(title, msg){
-  const d = document.createElement('div'); d.className = 'toast'; d.innerHTML = `<b>${esc(title)}</b>${esc(msg)}`; $('#toaster').appendChild(d);
-  setTimeout(() => { d.classList.add('is-out'); setTimeout(() => d.remove(), 350); }, 5500);
+function toast(title, msg, act){
+  const d = document.createElement('div'); d.className = 'toast'; d.innerHTML = `<b>${esc(title)}</b>${esc(msg)}${act ? `<button type="button">${esc(act.label)}</button>` : ''}`; $('#toaster').appendChild(d);
+  const bye = () => { d.classList.add('is-out'); setTimeout(() => d.remove(), 350); }; if(act) $('button', d).onclick = () => { act.fn(); bye(); };
+  setTimeout(bye, act ? 11000 : 5500);
 }
 
 /* ---------- files ---------- */
@@ -363,9 +479,9 @@ function paintFiles(fresh){
     : FINEST_SETS.map(s => { const l = list.filter(f => f.set === s.key); return l.length ? `<div class="set"><div class="set__head"><h2>${s.name}</h2><p>${s.line}</p></div><div class="grid grid--${s.key}">${l.map(f => card(f, fresh)).join('')}</div></div>` : ''; }).join('');
 }
 let opener = null, current = null;
-function show(id, box){ if(!opener) opener = document.activeElement; $(id).hidden = false; document.body.style.overflow = 'hidden'; $(id).scrollTop = 0; box.focus({ preventScroll:true }); }
+function show(id, box){ if(!opener) opener = document.activeElement; $(id).hidden = false; document.body.style.overflow = 'hidden'; $(id).scrollTop = 0; if(!embed || document.hasFocus()) box.focus({ preventScroll:true }); }
 function hideAll(){
-  ['#caseModal','#winModal','#drawer','#scrim'].forEach(s => $(s).hidden = true); document.body.style.overflow = ''; current = null; stopConfetti();
+  ['#caseModal','#winModal','#pageModal','#drawer','#scrim'].forEach(s => $(s).hidden = true); document.body.style.overflow = ''; current = null; stopConfetti();
   if(opener && opener.isConnected) opener.focus({ preventScroll:true }); opener = null;
 }
 const X = '<button class="x" data-close aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>';
@@ -373,7 +489,7 @@ function openFile(id){
   if(id < 1 || id > open_()) return;
   const f = fileBy(id), box = $('#caseModalBox'); current = id;
   $('#winModal').hidden = true; stopConfetti();
-  if(!S.readCases.includes(id)){ S.readCases.push(id); save(); }
+  if(!S.progress.read.includes(id)){ S.progress.read.push(id); save(); }
   box.innerHTML = X + picture(f, 'f__pic' + (f.set === 'case' || f.set === 'people' ? ' f__pic--fit' : ''), true) + `<div class="f__in">
     <p class="f__meta">File ${id} of ${GOAL} &middot; ${esc(f.tag)}${f.year ? ' &middot; ' + esc(f.year) : ''}</p><h2>${esc(f.title)}</h2><p class="f__hook">${esc(f.hook)}</p>
     ${f.sections.map(s => `<section><h3>${esc(s[0])}</h3><p>${esc(s[1]).replace(/\*([^*]+)\*/g, '<em>$1</em>')}</p></section>`).join('')}
@@ -389,9 +505,9 @@ function reveal(id){
   show('#winModal', box);
 }
 function milestone(n){
-  const box = $('#winBox'), days = dayset().size; hideAll(); box.className = 'modal__box modal__box--win';
+  const box = $('#winBox'), days = dayset().size, planner = window.P60.home; hideAll(); box.className = 'modal__box modal__box--win';
   box.innerHTML = X + (n === GOAL
-    ? `<img src="${fileBy(84).img}" alt="Fireworks over Times Square"><div class="w"><h2>The best city in the world</h2><p>84 hours. 84 true stories. Every window in the skyline is lit, the streets are safe, and the department works with skill and honesty. You did this in ${plural(days, 'day')}, one hour at a time. Congratulations, Commissioner.</p><div class="w__btns"><button class="btn btn--navy" data-case="84">Read the last file</button><button class="btn btn--line" style="margin:0" data-close>Back to the timer</button></div></div>`
+    ? `<img src="${fileBy(84).img}" alt="Fireworks over Times Square"><div class="w"><h2>The best city in the world</h2><p>84 hours. 84 true stories. Every window in the skyline is lit, the streets are safe, and the department works with skill and honesty. You did this in ${plural(days, 'day')}, one hour at a time. Congratulations, Commissioner.</p><p><b>168 gems</b> are yours in <a href="${planner}#today" ${embed ? 'target="_top"' : ''}>The Magic of America</a>.</p><div class="w__btns"><button class="btn btn--navy" data-case="84">Read the last file</button><button class="btn btn--line" style="margin:0" data-close>Back to the timer</button></div></div>`
     : `<img src="${fileBy(51).img}" alt="Officers climbing a bridge at sunrise"><div class="w"><h2>All fifty cases, done</h2><p>The case room is complete. Now meet the people behind the badge: 34 new stories about special units, pioneers, famous gear and the biggest days in New York. The windows you light next will be blue.</p><div class="w__btns"><button class="btn btn--navy" data-close>Start The Finest</button><button class="btn btn--line" style="margin:0" data-case="50">Read file 50</button></div></div>`);
   show('#winModal', box); setTimeout(() => Snd.play('win'), 1500); confetti();
 }
@@ -450,7 +566,7 @@ function paintList(){
   $('#precList').innerHTML = Object.entries(g).map(([b, l]) => `<div class="precgroup">${b}</div>` + l.map(p => `<button class="precrow ${p.code === sel ? 'is-on' : ''}" data-code="${p.code}"><b>${esc(p.name)}</b><i>${esc(p.hoods.slice(0, 3).join(', '))}</i></button>`).join('')).join('') || '<p class="empty">Nothing matches. Try a neighborhood, like Harlem.</p>';
 }
 function pick(code){
-  const p = PRECINCTS.find(x => x.code === code); if(!p) return; sel = code; if(!S.visited.includes(code)){ S.visited.push(code); save(); }
+  const p = PRECINCTS.find(x => x.code === code); if(!p) return; sel = code; if(!S.progress.visited.includes(code)){ S.progress.visited.push(code); save(); }
   const s = MAP_SHAPES.find(x => x.code === code), d = $('#precDetail');
   if(s){ V.w = base.w*.3; V.h = base.h*.3; V.x = s.cx - V.w/2; V.y = s.cy - V.h/2; view(); }
   paintMap(); $$('.precrow').forEach(r => r.classList.toggle('is-on', r.dataset.code === code));
@@ -464,15 +580,17 @@ function paintStats(){
   const h = hours(), o = open_(), wk = last(7).reduce((a, d) => a + d.m, 0), pw = last(14).slice(0, 7).reduce((a, d) => a + d.m, 0), days = dayset().size, r = rankFor(h), nx = RANKS.find(x => x.at > h), diff = wk - pw;
   $('#csKpis').innerHTML = [
     [o + ' of 84','Files open', o >= GOAL ? 'Every window is lit' : `${GOAL - o} to go`], [fmt(wk),'This week', diff === 0 ? 'Same as last week' : `${fmt(Math.abs(diff))} ${diff > 0 ? 'more' : 'less'} than last week`],
-    [plural(streak(),'day'),'Current streak', `Best so far: ${plural(bestStreak(),'day')}`], [days,'Days on duty', days ? `About ${fmt(S.totalMin/days)} each day` : 'Your first day starts with one patrol'],
-    [r.name,'Rank', nx ? `${nx.name} at ${nx.at} hours` : 'You run the department'], [S.readCases.length,'Files read', `${plural(S.visited.length,'precinct')} visited`]
+    [plural(streak(),'day'),'Current streak', `Best so far: ${plural(bestStreak(),'day')}`], [days,'Days on duty', days ? `About ${fmt(mins_()/days)} each day` : 'Your first day starts with one patrol'],
+    [r.name,'Rank', nx ? `${nx.name} at ${nx.at} hours` : 'You run the department'], [S.progress.read.length,'Files read', `${plural(S.progress.visited.length,'precinct')} visited`]
   ].map(k => `<div class="kpi"><span>${k[1]}</span><b>${esc(k[0])}</b><i>${esc(k[2])}</i></div>`).join('');
   $('#bars14').innerHTML = bars(14); $('#cs14').textContent = fmt(last(14).reduce((a, d) => a + d.m, 0));
   $('#rankList').innerHTML = RANKS.map(x => `<li class="${h >= x.at ? 'is-got' : ''} ${x === r ? 'is-now' : ''}"><span>${x.name}</span><span>${x.at}h</span></li>`).join('');
-  const st = { totalMin:S.totalMin, hours:h, cases:o, bestStreak:bestStreak(), bestDayShifts:Math.max(0, ...Array.from(dayset()).map(shiftsOn)), early:patrols().some(s => { const q = new Date(s.t).getHours(); return q >= 4 && q < 8; }), late:patrols().some(s => new Date(s.t).getHours() >= 23), read:S.readCases.length, visited:S.visited.length };
+  const ends = patrols().map(e => new Date(e.seg[e.seg.length-1]).getHours());
+  const st = { totalMin:mins_(), hours:h, cases:o, bestStreak:bestStreak(), bestDayShifts:Math.max(0, ...Array.from(dayset()).map(shiftsOn)), early:ends.some(q => q >= 4 && q < 8), late:ends.some(q => q >= 23), read:S.progress.read.length, visited:S.progress.visited.length };
   $('#medalGrid').innerHTML = MEDALS.map(m => `<div class="medal ${m.test(st) ? 'is-got' : ''}"><div class="rib" style="--a:${m.r[0]};--b:${m.r[1]};--c:${m.r[2]}"></div><b>${m.name}</b><span>${m.desc}</span></div>`).join('');
-  $('#logBody').innerHTML = S.sessions.slice().sort((a, b) => b.t - a.t).slice(0, 30).map(s => { const d = new Date(s.t); return `<tr><td>${d.toLocaleDateString('en-US', { month:'short', day:'numeric' })}, ${d.toLocaleTimeString('en-US', { hour:'numeric', minute:'2-digit' })}</td><td>${s.k === 'patrol' ? 'Patrol' : s.k === 'coffee' ? 'Coffee run' : 'Long break'}</td><td>${Number(s.m)} min</td></tr>`; }).join('') || '<tr><td colspan="3">Nothing yet. Finish one patrol and it will show up here.</td></tr>';
-  $('#logNote').textContent = S.sessions.length > 30 ? `Showing the latest 30 of ${S.sessions.length}.` : '';
+  const hist = patrols().map(e => ({ t:e.seg[e.seg.length-1], m:Math.floor(segMs(e.seg)/MIN + .01), k:'focus', x:e.x })).concat(S.breaks).sort((a, b) => b.t - a.t);
+  $('#logBody').innerHTML = hist.slice(0, 30).map(s => { const d = new Date(s.t); return `<tr><td>${d.toLocaleDateString('en-US', { month:'short', day:'numeric' })}, ${d.toLocaleTimeString('en-US', { hour:'numeric', minute:'2-digit' })}</td><td>${s.k === 'focus' ? 'Patrol' + (s.x ? `: ${esc(s.x)}` : '') : s.k === 'short' ? 'Coffee run' : 'Long break'}</td><td>${Number(s.m)} min</td></tr>`; }).join('') || '<tr><td colspan="3">Nothing yet. Finish one patrol and it will show up here.</td></tr>';
+  $('#logNote').textContent = hist.length > 30 ? `Showing the latest 30 of ${hist.length}.` : '';
 }
 function buildAcademy(){
   const col = ['--sky','--gold','--sky','--gold'];
@@ -483,29 +601,31 @@ function buildAcademy(){
 
 /* ---------- settings ---------- */
 function bindSettings(){
-  const ids = { patrol:'setPatrol', coffee:'setCoffee', tour:'setTour', cycle:'setCycle', goal:'setGoal' }, st = S.settings;
+  const ids = { patrol:'setPatrol', coffee:'setCoffee', tour:'setTour', cycle:'setCycle', goal:'setGoal' }, st = new Proxy({}, { get:(o, k) => S.settings[k], set:(o, k, v) => { S.settings[k] = v; touch('settings'); return true; } });
   const fill = () => { Object.entries(ids).forEach(([k, i]) => $('#' + i).value = st[k]); const cur = [st.patrol, st.coffee, st.tour, st.cycle].join(); $$('[data-preset]').forEach(b => b.classList.toggle('is-on', b.dataset.preset === cur)); };
-  const apply = () => { if(!T.running && T.remainMs >= T.planMs) setMode(T.mode); fill(); paintMeta(); paintProgress(); save(); };
+  const apply = () => { if(!S.timer.running && !S.timer.elapsedBefore) setMode(S.timer.mode); fill(); paintMeta(); paintProgress(); save(); };
   Object.entries(ids).forEach(([k, i]) => {
     const inp = $('#' + i), commit = () => { const v = parseInt(inp.value, 10); st[k] = Math.max(+inp.min, Math.min(+inp.max, isNaN(v) ? st[k] : v)); apply(); };
     inp.addEventListener('change', commit);
     $$('[data-step]', inp.parentElement).forEach(b => b.onclick = () => { inp.value = (parseInt(inp.value, 10) || 0) + +b.dataset.step; commit(); });
   });
   $$('[data-preset]').forEach(b => b.onclick = () => { [st.patrol, st.coffee, st.tour, st.cycle] = b.dataset.preset.split(',').map(Number); apply(); });
-  Object.entries({ setAutoBreak:'autoBreak', setAutoWork:'autoWork', setSound:'sound', setNotify:'notify', setMotion:'noMotion' }).forEach(([i, k]) => {
+  const toggles = { setAutoBreak:'autoBreak', setAutoWork:'autoWork', setSound:'sound', setNotify:'notify', setMotion:'noMotion' };
+  Object.entries(toggles).forEach(([i, k]) => {
     const inp = $('#' + i); inp.checked = !!st[k];
     inp.onchange = () => { st[k] = inp.checked; if(k === 'noMotion') document.body.classList.toggle('no-motion', st[k]); if(k === 'sound'){ Snd.wake(); Snd.arm(); } if(k === 'notify' && inp.checked && 'Notification' in window) Notification.requestPermission().then(note); save(); };
   });
-  document.body.classList.toggle('no-motion', st.noMotion); document.body.classList.toggle('is-muted', st.muted);
   const vol = $('#setVol'), rep = $('#setRepeat'), lab = () => { $('#volVal').textContent = st.vol + '%'; $('#repVal').textContent = st.repeat; }; vol.value = st.vol; rep.value = st.repeat; lab();
   vol.oninput = () => { st.vol = +vol.value; lab(); save(); }; vol.onchange = () => { Snd.wake(); Snd.play('click'); Snd.arm(); }; rep.oninput = () => { st.repeat = +rep.value; lab(); Snd.arm(); save(); };
   $('#btnTestSound').onclick = () => { Snd.wake(); if(st.muted || !st.vol) return toast('Sound is off', 'Tap the speaker icon or turn the volume up.'); setTimeout(() => Snd.play('shift'), 120); };
   $('#btnSound').onclick = () => { st.muted = !st.muted; document.body.classList.toggle('is-muted', st.muted); Snd.wake(); Snd.arm(); if(!st.muted) Snd.play('click'); save(); };
-  $('#btnWipe').onclick = () => { if(!confirm('Erase every hour, file, rank and task on this device? You cannot undo this.')) return; wiping = true; clearTimeout(saveT); localStorage.removeItem(KEY); location.reload(); };
+  $('#btnWipe').onclick = () => { if(!confirm(acct ? 'Erase every hour, file, rank and task in your account, on all your devices? You cannot undo this.' : 'Erase every hour, file, rank and task on this device? You cannot undo this.')) return; const n = freshState(); n.settings = { ...S.settings }; n.settingsAt = S.settingsAt; n.tasksAt = Math.max(Date.now(), S.tasksAt + 1); n.linkAt = Math.max(Date.now(), S.linkAt + 1); n.timer.at = Math.max(Date.now(), S.timer.at + 1); n.last = S.last; n.post = S.post; n.progress.epoch = Math.max(Date.now(), S.progress.epoch + 1); S = n; put(slot(), JSON.stringify(S)); put(OLD + '-backup', null); flush(); hideAll(); afterStateChange(); toast('A fresh start', 'Everything is back at zero.'); };
   $('#btnExport').onclick = () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(S, null, 2)], { type:'application/json' })); a.download = 'precinct60-progress.json'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); };
   const note = () => { $('#notifyNote').textContent = !('Notification' in window) ? 'This browser cannot show notifications.' : Notification.permission === 'denied' ? 'Your browser is blocking notifications for this site. You can change that in the browser settings.' : ''; };
-  fill(); note();
+  applySettings = () => { fill(); lab(); vol.value = st.vol; rep.value = st.repeat; Object.entries(toggles).forEach(([i, k]) => $('#' + i).checked = !!st[k]); document.body.classList.toggle('no-motion', st.noMotion); document.body.classList.toggle('is-muted', st.muted); };
+  applySettings(); note();
 }
+let applySettings = () => {};
 
 /* ---------- moving around ---------- */
 const VIEWS = ['duty','cases','map','academy','compstat'];
@@ -523,40 +643,61 @@ function wire(){
     if((b = t('[data-case]'))) return openFile(+b.dataset.case);
     if((b = t('.win.is-lit'))) return openFile(+b.dataset.win);
   });
-  $$('.mtab').forEach(b => b.onclick = () => { if(b.dataset.mode === T.mode) return; if((T.running || T.remainMs < T.planMs) && !confirm('Change now? The time on this round will not be counted.')) return; Snd.cancel(); setMode(b.dataset.mode); say(T.mode === 'patrol' ? 'idle' : 'break'); });
-  $('#btnGo').onclick = () => T.running ? pause() : start();
-  $('#btnReset').onclick = () => { if(T.remainMs < T.planMs || T.running) if(!confirm('Start this round again from the beginning?')) return; reset(); };
-  $('#btnSkip').onclick = () => { const spent = T.planMs - left(); if(T.mode === 'patrol' && spent > 60000 && !confirm(`Finish early? Your ${plural(Math.floor(spent/60000), 'minute')} will be counted.`)) return; finish({ skip:true, spent }); };
+  $$('.mtab').forEach(b => b.onclick = () => { const m = Object.keys(MODE).find(k => MODE[k] === b.dataset.mode); if(m === S.timer.mode) return; if(elapsed() > 0 && !confirm('Change now? The time on this round will not be counted.')) return; setMode(m); say(isPatrol() ? 'idle' : 'break'); });
+  $('#btnGo').onclick = () => S.timer.running ? pause() : start();
+  $('#btnReset').onclick = () => { if(elapsed() > 0 && !confirm('Start this round again from the beginning?')) return; setMode(S.timer.mode); };
+  $('#btnSkip').onclick = () => { const spent = elapsed(); if(isPatrol() && spent > MIN && !confirm(`Finish early? Your ${plural(Math.floor(spent/MIN), 'minute')} will be counted.`)) return; finish(true); };
   $('#btnSettings').onclick = () => { opener = document.activeElement; $('#drawer').hidden = $('#scrim').hidden = false; document.body.style.overflow = 'hidden'; $('#btnCloseDrawer').focus(); }; $('#btnCloseDrawer').onclick = hideAll;
   $('#buddyMore').onclick = () => { say(); cheer(); };
-  $('#memoForm').onsubmit = e => { e.preventDefault(); const i = $('#memoInput'), txt = i.value.trim(); if(!txt) return i.focus(); const id = Date.now(); S.tasks.push({ id, txt, est:Math.max(1, Math.min(20, parseInt($('#memoEstIn').value, 10) || 1)), done_p:0, done:false }); if(S.activeTask == null) S.activeTask = id; i.value = ''; $('#memoEstIn').value = 1; paintMemo(); save(); };
-  $('#memoList').onclick = e => { const b = e.target.closest('[data-act]'); if(!b) return; const id = +b.closest('.task').dataset.id, t = S.tasks.find(x => x.id === id), a = b.dataset.act; if(!t) return; if(a === 'done'){ t.done = !t.done; if(t.done && S.activeTask === id) S.activeTask = null; } if(a === 'del'){ S.tasks = S.tasks.filter(x => x !== t); if(S.activeTask === id) S.activeTask = null; } if(a === 'focus'){ S.activeTask = S.activeTask === id ? null : id; t.done = false; } paintMemo(); save(); };
-  $('#btnClearDone').onclick = () => { S.tasks = S.tasks.filter(t => !t.done); paintMemo(); save(); };
+  $('#memoForm').onsubmit = e => { e.preventDefault(); const i = $('#memoInput'), txt = i.value.trim(); if(!txt) return i.focus(); const id = uid(); S.tasks.push({ id, title:txt, est:Math.max(1, Math.min(20, parseInt($('#memoEstIn').value, 10) || 1)), act:0, done:false }); if(S.activeTaskId == null) S.activeTaskId = id; touch('tasks'); i.value = ''; $('#memoEstIn').value = 1; paintMemo(); save(); };
+  $('#memoList').onclick = e => { const b = e.target.closest('[data-act]'); if(!b) return; const id = b.closest('.task').dataset.id, t = S.tasks.find(x => x.id === id), a = b.dataset.act; if(!t) return; if(a === 'done'){ t.done = !t.done; if(t.done && S.activeTaskId === id) S.activeTaskId = null; } if(a === 'del'){ S.tasks = S.tasks.filter(x => x !== t); if(S.activeTaskId === id) S.activeTaskId = null; } if(a === 'focus'){ S.activeTaskId = S.activeTaskId === id ? null : id; t.done = false; } touch('tasks'); paintMemo(); save(); };
+  $('#btnClearDone').onclick = () => { S.tasks = S.tasks.filter(t => !t.done); touch('tasks'); paintMemo(); save(); };
   $('#caseSearch').oninput = e => { query = e.target.value; paintFiles(); };
   $('#eraChips').onclick = e => { const c = e.target.closest('[data-era]'); if(c){ filter = c.dataset.era; paintFiles(); } };
   $('#chapters').onclick = e => { const c = e.target.closest('[data-chapter]'); if(c){ chapter = c.dataset.chapter; filter = 'all'; paintFiles(); } };
   $('#precSearch').oninput = paintList; $('#precList').onclick = e => { const r = e.target.closest('[data-code]'); if(r) pick(r.dataset.code); };
   $('#acadTabs').onclick = e => { const b = e.target.closest('[data-acad]'); if(b){ $$('#acadTabs .chip').forEach(x => x.classList.toggle('is-on', x === b)); $$('.acadpane').forEach(p => p.classList.toggle('is-on', p.id === 'acad-' + b.dataset.acad)); } };
   document.addEventListener('keydown', e => {
-    const modal = !$('#caseModal').hidden ? '#caseModal' : !$('#winModal').hidden ? '#winModal' : !$('#drawer').hidden ? '#drawer' : null;
+    const modal = !$('#caseModal').hidden ? '#caseModal' : !$('#pageModal').hidden ? '#pageModal' : !$('#winModal').hidden ? '#winModal' : !$('#drawer').hidden ? '#drawer' : null;
     if(e.key === 'Escape' && modal) return hideAll();
     if(e.key === 'Tab' && modal){ const f = $$('button:not(:disabled),a[href],input', $(modal)), a = f[0], z = f[f.length-1]; if(e.shiftKey && (document.activeElement === a || !$(modal).contains(document.activeElement))){ e.preventDefault(); z.focus(); } else if(!e.shiftKey && document.activeElement === z){ e.preventDefault(); a.focus(); } return; }
     if(current && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) return openFile(current + (e.key === 'ArrowRight' ? 1 : -1));
-    if(e.code === 'Space' && !modal && document.body.dataset.view === 'duty' && !/^(INPUT|BUTTON|A|TEXTAREA|SUMMARY)$/.test(document.activeElement.tagName)){ e.preventDefault(); T.running ? pause() : start(); }
+    if(e.code === 'Space' && !modal && document.body.dataset.view === 'duty' && !/^(INPUT|BUTTON|A|TEXTAREA|SUMMARY)$/.test(document.activeElement.tagName)){ e.preventDefault(); S.timer.running ? pause() : start(); }
   });
-  const wake = () => { if(document.hidden) return; tick(); if(T.running){ Snd.wake(); Snd.arm(); } else paintProgress(); };
-  document.addEventListener('visibilitychange', () => document.hidden ? persist() : wake()); addEventListener('focus', wake); addEventListener('pageshow', wake);
-  addEventListener('pagehide', persist); addEventListener('beforeunload', persist);
-  document.addEventListener('pointerdown', () => { if(T.running) Snd.wake(); });
+  const wake = () => { if(document.hidden) return; tick(); if(S.timer.running){ Snd.wake(); Snd.arm(); } else paintProgress(); };
+  document.addEventListener('visibilitychange', () => document.hidden ? flush() : wake()); addEventListener('focus', wake); addEventListener('pageshow', wake);
+  addEventListener('pagehide', flush);
+  addEventListener('storage', e => { if(e.key === slot() && e.newValue){ const o = parse(e.newValue); if(o){ S = merge(S, o); afterStateChange(); } } });
+  document.addEventListener('pointerdown', () => { if(S.timer.running) Snd.wake(); });
   let small = innerWidth <= 820; addEventListener('resize', () => { if(small !== (innerWidth <= 820)){ small = !small; buildSkyline(); } if(mapReady) view(); });
 }
 
-load(); wire(); bindSettings(); buildAcademy(); buildSkyline(); silhouettes();
+wire(); bindSettings(); buildAcademy(); buildSkyline(); silhouettes();
 if(!PRECINCTS.some(p => p.code === S.post)) S.post = PRECINCTS[Math.floor(Math.random()*PRECINCTS.length)].code;
-paintAll(); say('idle');
+paintMode(); paintClock(); paintAll(); say('idle');
 const h0 = location.hash.slice(1); if(VIEWS.includes(h0) && h0 !== 'duty') go(h0);
 if(open_() >= HALF) chapter = 'finest';
-restore();
-if(!S.ch2){ S.ch2 = true; if(open_() > HALF) setTimeout(() => toast('Welcome back', `Your extra hours just opened ${plural(open_() - HALF, 'new file')} in The Finest.`), 1200); save(); }
+
+/* for cloud.js and link.js */
+window.P60 = {
+  get S(){ return S; }, set S(v){ S = v; }, get acct(){ return acct; },
+  $, $$, esc, pad, fmt, dayKey, segMs, KEY, ACCT, MIN, embed, slot, put, ls, jsonOf, sanitize, merge, parse, freshState, recount, cleanLink, elapsed, plural,
+  save, flush, touch, editRound, setMode, start, pause, checkUnlocks, afterStateChange, paintAll, toast, go, show, hideAll, X,
+  linked:() => false, wake:() => Snd.wake(),
+  ask:async (t, x, yes, no) => confirm([t, x, yes ? `OK: ${yes}. Cancel: ${no || 'go back'}.` : ''].filter(Boolean).join('\n\n')),
+  /* Open the copy of an account, or the one of this browser when u is null */
+  openSlot(u, quiet){
+    if(!quiet) flush(); clearTimeout(saveT); acct = u; put(ACCT, u ? JSON.stringify(u) : null);
+    const raw = ls(slot()), n = parse(raw) || freshState(); if(u && !raw){ n.progress.epoch = 0; n.settings = { ...S.settings }; n.timer.at = 0; } n.post = n.post || S.post; S = n;
+  },
+  boot(){
+    const t = S.timer;
+    if(t.running && t.mode !== 'focus' && Date.now() - endsAt(t) > 12*HOUR) setMode('focus');
+    else if(t.running && Date.now() - endsAt(t) > 12*HOUR) setMode('focus');                     // too long ago to be real
+    else if(t.running){ drive(); tick(); }
+    checkUnlocks(); if(hello) setTimeout(() => toast('Welcome back', `Your extra hours just opened ${plural(open_() - HALF, 'new file')} in The Finest.`), 1200);
+    save();
+  }
+};
 setInterval(tick, 1000);
 })();

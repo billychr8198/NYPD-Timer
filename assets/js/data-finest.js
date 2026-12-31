@@ -140,20 +140,22 @@ window.FINEST = [
   credit:'New York World-Telegram and the Sun, 1937, Library of Congress',
   src:['Atlas Obscura: Meet Deadshot Mary','https://www.atlasobscura.com/articles/meet-deadshot-mary-new-york-citys-1930s-undercover-cop-superstar'] },
 
-{ id:67, set:'people', title:'Jack Maple', hook:'He covered a wall with maps and called them the Charts of the Future.', year:'1994', photo:false, plate:'MAPLE',
+{ id:67, set:'people', title:'Jack Maple', hook:'He covered a wall with maps and called them the Charts of the Future.', year:'1994',
   sections:[
     ['Who he was','Jack Maple began as a transit officer in 1970. He wore a bow tie, a Homburg hat and two-tone shoes, and he could not stop asking why the same crimes kept happening in the same places.'],
     ['What he did','He marked every subway robbery on huge paper maps with crayons. Patterns appeared. When William Bratton became police commissioner in 1994, he brought Maple with him, and the idea became CompStat.'],
     ['What he left behind','CompStat runs on four steps: get good information early, act quickly, use what works, and keep checking. Police across the world use it. Critics say that too much pressure on numbers can lead to bad reporting, which is why honest data matters so much.']],
   lesson:'What gets tracked gets better. Open the CompStat page here and look for your own pattern.',
+  credit:'Richard Corkery, NY Daily News Archive via Getty Images',
   src:['Government Technology: Jack Maple, Betting on Intelligence','https://www.govtech.com/magazines/gt/jack-maple-betting-on-intelligence.html'] },
 
-{ id:68, set:'people', title:'Benjamin Ward', hook:'From his first beat in Brooklyn to the top office in the department.', year:'1984 to 1989', photo:false, plate:'WARD',
+{ id:68, set:'people', title:'Benjamin Ward', hook:'From his first beat in Brooklyn to the top office in the department.', year:'1984 to 1989',
   sections:[
     ['Who he was','Benjamin Ward was one of eleven children from Weeksville, Brooklyn. He served in the Army in World War II and joined the NYPD in 1951. At the 80th Precinct he was the first Black officer, and he was not made welcome.'],
     ['What he did','He studied while he worked and earned a law degree. In January 1984 he became New York\u2019s first Black police commissioner. The crack years were beginning, and he led the department through some of its hardest times, with both praise and criticism.'],
     ['What he left behind','He believed officers should know the people on their streets, and he is remembered as an early supporter of community policing. The library at the Police Academy is named after him.']],
   lesson:'He studied around a full-time job. One honest hour at a time really does add up.',
+  credit:'Benjamin Ward Papers, Special Collections, Lloyd Sealy Library, John Jay College of Criminal Justice, CUNY',
   src:['Amsterdam News: Academy library named for Benjamin Ward','https://amsterdamnews.com/news/2017/11/21/nypd-police-academy-library-named-after-citys-firs/'] },
 
 { id:69, set:'people', title:'Steven McDonald', hook:'He forgave, and he kept saying it for thirty years.', year:'1986 to 2017',
