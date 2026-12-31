@@ -1,1267 +1,562 @@
-/* ============================================================
-   PRECINCT 60 — application logic
-   ------------------------------------------------------------
-   The timer never counts down by subtracting from a variable.
-   It stores an absolute finish time and asks the device clock how
-   much is left, so throttled background tabs, sleeping laptops and
-   slow frames cannot make it drift.
-   ============================================================ */
+/* PRECINCT 60
+   The timer never counts down a variable. It stores the exact finish time and
+   asks the device clock how much is left, so slow background tabs cannot drift. */
 (function () {
 'use strict';
 
 const $  = (s, r) => (r || document).querySelector(s);
 const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
-const KEY = 'precinct60.v3';
-const MAX_HOURS = 50;
+const KEY = 'precinct60.v3';          // same key as version one, so progress carries over
+const GOAL = 84, HALF = 50;
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const pad = n => String(n).padStart(2,'0');
 
-/* ------------------------------------------------------------------ state */
-const DEFAULTS = {
-  patrol:60, coffee:10, tour:40, cycle:4,
-  autoBreak:false, autoWork:false,
-  sound:true, vol:80, repeat:2, notify:false,
-  goal:2, noMotion:false, muted:false
-};
+/* ---------- one list of 84 files, one shape ---------- */
+const FILES = [
+  ...CASE_FILES.map(c => ({
+    id:c.id, set:'case', title:c.title, hook:c.hook, year:c.year || '', tag:c.category, era:c.era,
+    img:c.img, thumb:`assets/img/cases/thumb/case-${pad(c.id)}.webp`,
+    sections:[['How it began',c.background],['What happened',c.incident],['The investigation',c.investigation],['What changed',c.aftermath]]
+  })),
+  ...FINEST.map(f => {
+    const pic = f.photo !== false;
+    return Object.assign({}, f, {
+      tag:FINEST_SETS.find(s => s.key === f.set).name, era:f.set,
+      img:pic ? `assets/img/finest/file-${f.id}.webp` : null,
+      thumb:pic ? `assets/img/finest/file-${f.id}-s.webp` : null });
+  })
+];
+const fileBy = id => FILES[id - 1];
+const picture = (f, cls, big) => f.img
+  ? `<img class="${cls}" src="${big ? f.img : f.thumb}" alt="" ${big ? '' : 'loading="lazy"'}>`
+  : `<div class="${cls} plate"><b>${esc(f.plate)}</b></div>`;
 
-let S = {
-  v:3,
-  settings:Object.assign({}, DEFAULTS),
-  totalMin:0,
-  sessions:[],          // { t:epochMs, m:minutes, k:mode }
-  tasks:[],
-  activeTask:null,
-  cycle:0,
-  readCases:[],
-  visited:[],
-  seenWin:false,
-  post:null,
-  timer:null            // persisted so a reload can pick the shift back up
-};
+/* ---------- state ---------- */
+const DEFAULTS = { patrol:60, coffee:10, tour:40, cycle:4, autoBreak:false, autoWork:false, sound:true, vol:80, repeat:2, notify:false, goal:2, noMotion:false, muted:false };
+let S = { v:3, settings:Object.assign({}, DEFAULTS), totalMin:0, sessions:[], tasks:[], activeTask:null, cycle:0, readCases:[], visited:[], seenWin:false, seen84:false, ch2:false, post:null, timer:null };
+let wiping = false, saveT = null;
 
 function load(){
   try{
-    const raw = localStorage.getItem(KEY);
-    if(!raw) return;
-    const d = JSON.parse(raw);
+    const d = JSON.parse(localStorage.getItem(KEY) || 'null');
+    if(!d) return;
     S = Object.assign(S, d);
     S.settings = Object.assign({}, DEFAULTS, d.settings || {});
-  }catch(e){ console.warn('Could not read saved progress:', e); }
+  }catch(e){ console.warn('Could not read saved progress', e); }
 }
-let saveHandle = null;
-function save(){
-  clearTimeout(saveHandle);
-  saveHandle = setTimeout(() => {
-    try{
-      S.timer = T.running || T.remainMs !== T.planMs
-        ? { mode:T.mode, running:T.running, endsAt:T.endsAt, remainMs:T.remainMs, planMs:T.planMs }
-        : null;
-      localStorage.setItem(KEY, JSON.stringify(S));
-    }catch(e){ console.warn('Could not save progress:', e); }
-  }, 220);
+function persist(){
+  if(wiping) return;
+  S.timer = { mode:T.mode, running:T.running, endsAt:T.endsAt, remainMs:T.remainMs, planMs:T.planMs };
+  try{ localStorage.setItem(KEY, JSON.stringify(S)); }catch(e){ console.warn('Could not save progress', e); }
 }
+function save(){ clearTimeout(saveT); saveT = setTimeout(persist, 200); }
 
-/* ------------------------------------------------------------- derived */
-const hoursDone   = () => S.totalMin / 60;
-const casesOpen   = () => Math.min(MAX_HOURS, Math.floor(S.totalMin / 60));
-const modeMinutes = m => S.settings[m];
-
-function rankFor(h){
-  let r = RANKS[0];
-  for(const x of RANKS) if(h + 1e-9 >= x.at) r = x;
-  return r;
-}
-function dayKey(ts){
-  const d = new Date(ts);
-  return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
-}
-function focusMinutesOn(key){
-  return S.sessions.reduce((a,s) => a + (s.k === 'patrol' && dayKey(s.t) === key ? s.m : 0), 0);
-}
-function shiftsOn(key){
-  return S.sessions.reduce((a,s) => a + (s.k === 'patrol' && dayKey(s.t) === key ? 1 : 0), 0);
-}
+/* ---------- numbers ---------- */
+const hours = () => S.totalMin / 60;
+const open_ = () => Math.min(GOAL, Math.floor(S.totalMin / 60));
+const rankFor = h => RANKS.reduce((r, x) => h + 1e-9 >= x.at ? x : r, RANKS[0]);
+const dayKey = t => { const d = new Date(t); return d.getFullYear() + '-' + pad(d.getMonth()+1) + '-' + pad(d.getDate()); };
+const patrols = () => S.sessions.filter(s => s.k === 'patrol');
+const minsOn = k => patrols().reduce((a, s) => a + (dayKey(s.t) === k ? s.m : 0), 0);
+const shiftsOn = k => patrols().filter(s => dayKey(s.t) === k).length;
+const dayset = () => new Set(patrols().map(s => dayKey(s.t)));
 function streak(){
-  const days = new Set(S.sessions.filter(s=>s.k==='patrol').map(s=>dayKey(s.t)));
-  if(!days.size) return 0;
-  const today = new Date(); today.setHours(0,0,0,0);
-  let n = 0, probe = new Date(today);
-  if(!days.has(dayKey(probe))) probe.setDate(probe.getDate()-1);
-  while(days.has(dayKey(probe))){ n++; probe.setDate(probe.getDate()-1); }
+  const days = dayset(), p = new Date(); p.setHours(12,0,0,0);
+  if(!days.has(dayKey(p))) p.setDate(p.getDate()-1);
+  let n = 0; while(days.has(dayKey(p))){ n++; p.setDate(p.getDate()-1); }
   return n;
 }
 function bestStreak(){
-  const days = Array.from(new Set(S.sessions.filter(s=>s.k==='patrol').map(s=>dayKey(s.t)))).sort();
   let best = 0, run = 0, prev = null;
-  for(const k of days){
-    const d = new Date(k + 'T00:00:00');
-    run = (prev && (d - prev) === 86400000) ? run + 1 : 1;
+  Array.from(dayset()).sort().forEach(k => {
+    const d = new Date(k + 'T12:00:00');
+    run = prev && Math.round((d - prev)/864e5) === 1 ? run + 1 : 1;
     prev = d; best = Math.max(best, run);
-  }
+  });
   return best;
 }
-function fmtHM(min){
-  const h = Math.floor(min/60), m = Math.round(min%60);
-  return h ? `${h}h ${m}m` : `${m}m`;
-}
-function clockText(ms){
-  const t = Math.max(0, Math.ceil(ms/1000));
-  const h = Math.floor(t/3600), m = Math.floor((t%3600)/60), s = t%60;
-  const mm = String(h ? m : m).padStart(2,'0'), ss = String(s).padStart(2,'0');
-  return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+const fmt = m => { m = Math.round(m); const h = Math.floor(m/60), r = m % 60; return h ? (r ? `${h}h ${r}m` : `${h}h`) : `${r}m`; };
+const clockText = ms => { const t = Math.max(0, Math.ceil(ms/1000)); return pad(Math.floor(t/60)) + ':' + pad(t % 60); };
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+function last(n){
+  const out = [], b = new Date(); b.setHours(12,0,0,0);
+  for(let i = n-1; i >= 0; i--){ const d = new Date(b); d.setDate(d.getDate()-i); out.push({ d, k:dayKey(d), m:minsOn(dayKey(d)) }); }
+  return out;
 }
 
-/* ============================================================
-   AUDIO
-   Sounds are decoded once, then scheduled on the AudioContext
-   timeline. A scheduled buffer still fires while the tab is
-   hidden, which is what makes the alarm reliable.
-   ============================================================ */
-const Audio_ = {
-  ctx:null, buffers:{}, pending:[], ready:false,
-  files:{
-    shift:'assets/audio/shift-complete.mp3',
-    brk:'assets/audio/break-complete.mp3',
-    unlock:'assets/audio/case-unlock.mp3',
-    rank:'assets/audio/rank-up.mp3',
-    win:'assets/audio/city-secured.mp3',
-    click:'assets/audio/ui-click.mp3'
-  },
-
+/* ---------- sound ----------
+   The alarm is placed on the audio timeline when the clock starts, so it can
+   ring while the tab is hidden. It is placed again whenever the tab wakes up. */
+const Snd = {
+  ctx:null, buf:{}, want:null, queue:[], startAt:null,
+  files:{ shift:'shift-complete', brk:'break-complete', unlock:'case-unlock', rank:'rank-up', win:'city-secured', click:'ui-click' },
   init(){
     if(this.ctx) return;
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if(!AC) return;
+    const AC = window.AudioContext || window.webkitAudioContext; if(!AC) return;
     this.ctx = new AC();
-    Object.entries(this.files).forEach(([k,url]) => {
-      fetch(url).then(r => r.arrayBuffer())
-        .then(b => new Promise((res,rej) => this.ctx.decodeAudioData(b,res,rej)))
-        .then(buf => { this.buffers[k] = buf; this.ready = true; })
-        .catch(() => {}); // falls through to the <audio> fallback below
-    });
+    Object.entries(this.files).forEach(([k, f]) => fetch(`assets/audio/${f}.mp3`).then(r => r.arrayBuffer())
+      .then(b => new Promise((ok, no) => this.ctx.decodeAudioData(b, ok, no)))
+      .then(b => { this.buf[k] = b; if(this.want && this.want.key === k) this.arm(); }).catch(() => {}));
   },
-  resume(){
+  wake(){
     this.init();
-    if(this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
+    if(this.ctx && this.ctx.state !== 'running') this.ctx.resume().then(() => this.arm()).catch(() => {});
   },
-  gain(){
-    return (S.settings.muted || !S.settings.sound) ? 0 : (S.settings.vol/100);
+  vol(){ return S.settings.muted ? 0 : S.settings.vol/100; },
+  node(key, at, mul){
+    const s = this.ctx.createBufferSource(), g = this.ctx.createGain();
+    s.buffer = this.buf[key]; g.gain.value = this.vol()*mul; s.connect(g).connect(this.ctx.destination); s.start(at); return s;
   },
-
-  /** Play now (UI feedback). */
-  play(key, vol){
-    if(this.gain() <= 0) return;
-    this._fire(key, 0, vol);
+  play(key, mul){
+    if(this.vol() <= 0) return;
+    if(this.ctx && this.buf[key] && this.ctx.state === 'running') return this.node(key, this.ctx.currentTime, mul || 1);
+    const a = new Audio(`assets/audio/${this.files[key]}.mp3`); a.volume = Math.min(1, this.vol()*(mul || 1)); a.play().catch(() => {});
   },
-
-  /** Schedule `delayMs` from now — survives a backgrounded tab. */
-  schedule(key, delayMs, repeats){
-    this.cancel();
-    if(this.gain() <= 0) return;
-    const n = Math.max(1, repeats || 1);
-    const gap = 1.55;
-    for(let i = 0; i < n; i++){
-      this._fire(key, delayMs/1000 + i*gap, 1, true);
-    }
+  schedule(key, endsAt){ this.want = { key, endsAt }; this.arm(); },
+  arm(){
+    if(!this.want || this.ringing()) return;
+    this.clear();
+    const { key, endsAt } = this.want, wait = (endsAt - Date.now())/1000;
+    if(wait <= 0 || !S.settings.sound || this.vol() <= 0 || !this.ctx || !this.buf[key] || this.ctx.state !== 'running') return;
+    this.startAt = this.ctx.currentTime + wait;
+    for(let i = 0; i < S.settings.repeat; i++) this.queue.push(this.node(key, this.startAt + i*(this.buf[key].duration + .5), 1));
   },
-  cancel(){
-    this.pending.forEach(src => { try{ src.stop(0); }catch(e){} });
-    this.pending = [];
-  },
-
-  _fire(key, when, volMul, track){
-    const buf = this.buffers[key];
-    if(this.ctx && buf){
-      try{
-        const src = this.ctx.createBufferSource();
-        const g   = this.ctx.createGain();
-        src.buffer = buf;
-        g.gain.value = this.gain() * (volMul == null ? 1 : volMul);
-        src.connect(g).connect(this.ctx.destination);
-        src.start(this.ctx.currentTime + Math.max(0, when));
-        if(track) this.pending.push(src);
-        return;
-      }catch(e){ /* fall through */ }
-    }
-    // Fallback: plain <audio>. Less precise but better than silence.
-    const run = () => {
-      const a = new Audio(this.files[key]);
-      a.volume = Math.min(1, this.gain() * (volMul == null ? 1 : volMul));
-      a.play().catch(()=>{});
-    };
-    when > 0 ? setTimeout(run, when*1000) : run();
+  ringing(){ return this.startAt != null && this.ctx && this.ctx.state === 'running' && this.ctx.currentTime >= this.startAt - .3; },
+  clear(){ this.queue.forEach(n => { try{ n.stop(); }catch(e){} }); this.queue = []; this.startAt = null; },
+  cancel(){ this.want = null; this.clear(); },
+  finish(key){                                   // called when the time is up
+    const already = this.ringing(); this.want = null;
+    if(already){ this.queue = []; this.startAt = null; return; }   // it is ringing on its own, let it finish
+    this.clear();
+    if(S.settings.sound) for(let i = 0; i < S.settings.repeat; i++) setTimeout(() => this.play(key), i*3000);
   }
 };
 
-/* ============================================================
-   TIMER ENGINE
-   ============================================================ */
+/* ---------- timer ---------- */
 const T = { mode:'patrol', running:false, endsAt:null, remainMs:0, planMs:0 };
-
-/* A worker ticks even when the main thread is throttled. Built from a
-   Blob so the whole site still works when opened straight off disk. */
 let worker = null;
-function startWorker(){
-  if(worker) return;
-  try{
-    const src = 'let h=null;onmessage=e=>{if(e.data===\"go\"){clearInterval(h);h=setInterval(()=>postMessage(1),250);}else{clearInterval(h);h=null;}};';
-    worker = new Worker(URL.createObjectURL(new Blob([src], {type:'text/javascript'})));
-    worker.onmessage = tick;
-  }catch(e){ worker = null; }
-}
-let fallbackInterval = null;
+try{
+  worker = new Worker(URL.createObjectURL(new Blob(['let h;onmessage=e=>{clearInterval(h);if(e.data)h=setInterval(()=>postMessage(1),250)}'], { type:'text/javascript' })));
+  worker.onmessage = tick;
+}catch(e){}
+const drive = on => worker && worker.postMessage(on);
+const left = () => T.running ? Math.max(0, T.endsAt - Date.now()) : T.remainMs;
 
-function setMode(m, resetOnly){
-  T.mode = m;
-  T.planMs = modeMinutes(m) * 60000;
-  T.remainMs = T.planMs;
-  T.endsAt = null;
-  T.running = false;
-  Audio_.cancel();
-  document.body.dataset.mode = m;
-  document.body.classList.remove('is-running');
-  $$('.mtab').forEach(b => {
-    const on = b.dataset.mode === m;
-    b.classList.toggle('is-on', on);
-    b.setAttribute('aria-selected', on ? 'true' : 'false');
-  });
-  if(!resetOnly) paintClock();
-  save();
+function setMode(m){
+  T.mode = m; T.running = false; T.endsAt = null; T.planMs = T.remainMs = S.settings[m]*60000;
+  drive(false); paintMode(); paintClock(); save();
 }
-
-function startTimer(){
-  Audio_.resume();
+function start(quiet){
   if(T.remainMs <= 0) T.remainMs = T.planMs;
-  T.endsAt = Date.now() + T.remainMs;
-  T.running = true;
-  document.body.classList.add('is-running');
-  startWorker();
-  if(worker) worker.postMessage('go');
-  clearInterval(fallbackInterval);
-  fallbackInterval = setInterval(tick, 250);
-
-  Audio_.schedule(T.mode === 'patrol' ? 'shift' : 'brk', T.remainMs, S.settings.repeat);
-
-  if(T.mode === 'patrol') assignPost();
-  buddySay('running');
-  paintClock();
-  save();
+  T.endsAt = Date.now() + T.remainMs; T.running = true;
+  Snd.wake(); Snd.schedule(T.mode === 'patrol' ? 'shift' : 'brk', T.endsAt); drive(true);
+  if(!quiet){ if(T.mode === 'patrol' && T.remainMs === T.planMs) newPost(); say(T.mode === 'patrol' ? 'running' : 'break'); }
+  paintMode(); paintClock(); save();
 }
-
-function pauseTimer(){
+function pause(){
   if(!T.running) return;
-  T.remainMs = Math.max(0, T.endsAt - Date.now());
-  T.running = false;
-  T.endsAt = null;
-  document.body.classList.remove('is-running');
-  if(worker) worker.postMessage('stop');
-  clearInterval(fallbackInterval);
-  Audio_.cancel();
-  paintClock();
-  save();
+  T.remainMs = left(); T.running = false; T.endsAt = null;
+  drive(false); Snd.cancel(); paintMode(); paintClock(); save();
 }
+function reset(){ Snd.cancel(); setMode(T.mode); }
+function tick(){ if(!T.running) return; if(Date.now() >= T.endsAt) finish(); else paintClock(); }
 
-function resetTimer(){
-  const wasRunning = T.running;
-  T.running = false;
-  T.endsAt = null;
-  T.remainMs = T.planMs = modeMinutes(T.mode) * 60000;
-  document.body.classList.remove('is-running');
-  if(worker) worker.postMessage('stop');
-  clearInterval(fallbackInterval);
-  Audio_.cancel();
-  paintClock();
-  save();
-  if(wasRunning) toast('info','Reset','Clock is back to the top. No hours lost.');
-}
+function finish(o){
+  o = o || {};
+  const mode = T.mode, when = o.skip ? Date.now() : (T.endsAt || Date.now());
+  const mins = Math.floor((o.skip ? o.spent : T.planMs)/60000 + .01);
+  if(o.skip) Snd.cancel(); else if(o.away) Snd.cancel(); else Snd.finish(mode === 'patrol' ? 'shift' : 'brk');
 
-function tick(){
-  if(!T.running) return;
-  const remain = T.endsAt - Date.now();
-  if(remain <= 0){ finish(); return; }
-  T.remainMs = remain;
-  paintClock();
-}
-
-/** Called when a block runs out — or is skipped, or is recovered on reload. */
-function finish(opts){
-  opts = opts || {};
-  const mode = T.mode;
-  const planned = T.planMs;
-  const elapsed = opts.creditMs != null ? opts.creditMs : planned;
-
-  T.running = false;
-  T.endsAt = null;
-  document.body.classList.remove('is-running');
-  if(worker) worker.postMessage('stop');
-  clearInterval(fallbackInterval);
-
-  const minutes = Math.round(elapsed / 60000);
-  let unlocked = [];
-  let rankBefore = rankFor(hoursDone()).name;
-
-  if(minutes > 0){
-    S.sessions.push({ t:Date.now(), m:minutes, k:mode });
-    if(S.sessions.length > 800) S.sessions = S.sessions.slice(-800);
+  const before = open_(), rank0 = rankFor(hours()).name;
+  if(mins > 0){
+    S.sessions.push({ t:when, m:mins, k:mode });
+    if(S.sessions.length > 2000) S.sessions = S.sessions.slice(-2000);
     if(mode === 'patrol'){
-      const before = casesOpen();
-      S.totalMin += minutes;
-      const after = casesOpen();
-      for(let i = before + 1; i <= after; i++) unlocked.push(i);
-      if(S.activeTask != null){
-        const t = S.tasks.find(x => x.id === S.activeTask);
-        if(t){ t.done_p = (t.done_p || 0) + 1; if(t.done_p >= t.est) t.done = true; }
-      }
-      S.cycle++;
+      S.totalMin += mins; S.cycle++;
+      const t = S.tasks.find(x => x.id === S.activeTask);
+      if(t){ t.done_p = (t.done_p || 0) + 1; if(t.done_p >= t.est){ t.done = true; S.activeTask = null; } }
     }
   }
+  const next = mode !== 'patrol' ? 'patrol' : (mins > 0 && S.cycle % S.settings.cycle === 0 ? 'tour' : 'coffee');
+  setMode(next);
+  const now = open_(), rank1 = rankFor(hours()).name;
+  paintAll(now > before ? now : null);
 
-  if(!opts.silent){
-    Audio_.cancel();
-    if(!opts.quiet) Audio_.play(mode === 'patrol' ? 'shift' : 'brk');
-    notify(mode, minutes);
-  }
+  if(mode === 'patrol' && mins > 0){
+    cheer(); say('done');
+    if(now >= GOAL && !S.seen84){ S.seen84 = S.seenWin = true; milestone(GOAL); }
+    else if(now >= HALF && before < HALF && !S.seenWin){ S.seenWin = true; milestone(HALF); }
+    else if(now > before) reveal(now);
+    else toast('Patrol finished', `${plural(mins, 'minute')} added. ${next === 'tour' ? 'Take the long break, you have earned it.' : `Take ${S.settings.coffee} minutes off.`}`);
+    if(rank1 !== rank0) setTimeout(() => { Snd.play('rank', .7); toast('Promotion', `You are now ${rank1}.`); }, 2600);
+  }else if(mode !== 'patrol'){ say('idle'); if(!o.skip) toast('Break over', 'Ready for the next patrol?'); }
 
-  /* choose what comes next */
-  let next;
-  if(mode === 'patrol'){
-    next = (S.cycle % S.settings.cycle === 0) ? 'tour' : 'coffee';
-  }else{
-    next = 'patrol';
-  }
-
-  const rankAfter = rankFor(hoursDone()).name;
-
-  paintAll();
-  setMode(next, true);
-  paintClock();
-
-  if(mode === 'patrol'){
-    cheer();
-    buddySay('done');
-    toast('good','Shift complete', minutes + ' minutes logged. ' +
-      (next === 'tour' ? "Take the long break — you've earned it." : 'Ten minutes off, then we go again.'));
-    unlocked.forEach((id, i) => setTimeout(() => announceCase(id), 700 + i*900));
-  }else{
-    buddySay('idle');
-    toast('info','Break over','Back on post whenever you\u2019re ready.');
-  }
-
-  if(rankAfter !== rankBefore && minutes > 0){
-    setTimeout(() => {
-      Audio_.play('rank');
-      buddySay('rank');
-      toast('good','Promoted', 'You are now ' + rankAfter + '.');
-    }, 1400);
-  }
-
-  if(casesOpen() >= MAX_HOURS && !S.seenWin){
-    S.seenWin = true;
-    setTimeout(showWin, 2200);
-  }
-
-  save();
-
-  const auto = (next === 'patrol') ? S.settings.autoWork : S.settings.autoBreak;
-  if(auto) setTimeout(() => { if(!T.running) startTimer(); }, 1300);
+  if(!o.skip && !o.away) notify(mode, mins);
+  persist();
+  if((next === 'patrol' ? S.settings.autoWork : S.settings.autoBreak) && !o.away) setTimeout(() => { if(!T.running && T.mode === next && T.remainMs === T.planMs) start(); }, 1200);
 }
 
-/* Resync the moment the tab becomes visible again. */
-document.addEventListener('visibilitychange', () => {
-  if(!document.hidden){ Audio_.resume(); tick(); }
-});
-window.addEventListener('focus', tick);
-window.addEventListener('pageshow', tick);
-
-/* Restore a shift that was in progress when the page closed. */
-function restoreTimer(){
+function restore(){
   const t = S.timer;
-  if(!t || !t.mode){ setMode('patrol'); return; }
-  T.mode = t.mode;
-  T.planMs = t.planMs || modeMinutes(t.mode)*60000;
-  document.body.dataset.mode = T.mode;
-  $$('.mtab').forEach(b => {
-    const on = b.dataset.mode === T.mode;
-    b.classList.toggle('is-on', on);
-    b.setAttribute('aria-selected', on ? 'true' : 'false');
-  });
-
+  if(!t || !DEFAULTS[t.mode] || !t.planMs) return setMode('patrol');
+  T.mode = t.mode; T.planMs = t.planMs;
   if(t.running && t.endsAt){
-    const remain = t.endsAt - Date.now();
-    if(remain > 0){
-      T.remainMs = remain;
-      startTimer();
-      toast('info','Picked up where you left off', clockText(remain) + ' still on the clock.');
-      return;
-    }
-    /* It ran out while the page was closed. Credit it if that was
-       recent enough to be plausible; otherwise just reset. */
-    if(Date.now() - t.endsAt < 12*3600*1000){
-      T.remainMs = 0;
-      finish({ quiet:true });
-      toast('good','Welcome back','That shift finished while you were away — it\u2019s been logged.');
-      return;
-    }
-    setMode(t.mode);
-    return;
+    const r = t.endsAt - Date.now();
+    if(r > 0){ T.remainMs = r; return start(true); }
+    if(r > -12*36e5){ T.endsAt = t.endsAt; return finish({ away:true }); }
+    return setMode(t.mode);
   }
-  T.remainMs = t.remainMs != null ? t.remainMs : T.planMs;
-  T.running = false;
-  paintClock();
+  if(t.remainMs > 0 && t.remainMs < t.planMs){ T.remainMs = t.remainMs; paintMode(); paintClock(); }
+  else setMode(t.mode);
 }
-
-/* -------------------------------------------------------- notifications */
-function notify(mode, minutes){
+function notify(mode, mins){
   if(!S.settings.notify || !('Notification' in window) || Notification.permission !== 'granted') return;
-  const title = mode === 'patrol' ? 'Shift complete — Precinct 60' : 'Break over — Precinct 60';
-  const body  = mode === 'patrol'
-    ? minutes + ' minutes logged. Take your break.'
-    : 'Time to get back on post.';
-  try{ new Notification(title, { body, icon:'assets/img/favicon.png', tag:'precinct60' }); }catch(e){}
+  try{ new Notification(mode === 'patrol' ? 'Patrol finished' : 'Break over', { body:mode === 'patrol' ? `${plural(mins,'minute')} added. Time for a break.` : 'Ready for the next patrol?', icon:'assets/img/app-icon.png', tag:'precinct60' }); }catch(e){}
 }
 
-/* ============================================================
-   PAINTING
-   ============================================================ */
-const el = {};
-function cacheEls(){
-  ['clockDigits','ringFill','btnGo','goLabel','cycleNum','cycleTotal','doneToday','postLine',
-   'casesDone','caseFill','hoursLine','nextCaseLine','gauges','rankLabel','shieldDigits',
-   'donutFg','donutVal','donutGoal','tShifts','tFocus','tStreak','todayVerdict',
-   'weekBars','weekTotal','weekNote','memoList','memoEst','buddyText','buddyImg',
-   'caseGrid','casesUnlockedNum','csKpis','bars14','cs14','rankList','medalGrid',
-   'logBody','logNote','csHours','tickerTrack','videoGrid','faqList','precList',
-   'mapStage','boroSwitch','precDetail','toaster'].forEach(id => el[id] = document.getElementById(id));
+/* ---------- skyline: 84 windows, one per hour ---------- */
+function rng(seed){ return () => { seed = (seed*1664525 + 1013904223) % 4294967296; return seed/4294967296; }; }
+const order = (() => { const r = rng(60), a = Array.from({ length:GOAL }, (_, i) => i); for(let i = GOAL-1; i > 0; i--){ const j = Math.floor(r()*(i+1)); [a[i], a[j]] = [a[j], a[i]]; } return a; })();
+
+function tower(x, w, top, H, kind){
+  const c = x + w/2, r = (a, b, ww, h) => `M${a.toFixed(1)} ${b.toFixed(1)}h${ww.toFixed(1)}v${h.toFixed(1)}h${(-ww).toFixed(1)}z`;
+  let d = r(x, top, w, H - top + 2);
+  if(kind === 1) d += r(x + w*.18, top - w*.22, w*.64, w*.24) + r(x + w*.34, top - w*.44, w*.32, w*.24) + r(c - w*.025, top - w*1.02, w*.05, w*.6);
+  if(kind === 2) d += `M${x + w*.1} ${top}Q${c - w*.04} ${top - w*.3} ${c} ${top - w*1.15}Q${c + w*.04} ${top - w*.3} ${x + w*.9} ${top}z`;
+  if(kind === 3) d += r(x + w*.24, top - w*.05, w*.05, w*.06) + `M${x + w*.2} ${top - w*.12}v${-w*.26}l${w*.17} ${-w*.14}l${w*.17} ${w*.14}v${w*.26}z` + r(x + w*.24, top - w*.13, w*.03, w*.14) + r(x + w*.47, top - w*.13, w*.03, w*.14);
+  if(kind === 4) d += `M${x} ${top + 1}L${x + w} ${top - w*.3}V${top + 2}H${x}z`;
+  if(kind === 5) d += r(x + w*.14, top - w*.14, w*.5, w*.15);
+  return d;
 }
-
-function paintClock(){
-  const ms = T.running ? Math.max(0, T.endsAt - Date.now()) : T.remainMs;
-  const txt = clockText(ms);
-  el.clockDigits.textContent = txt;
-  el.clockDigits.classList.toggle('is-low', T.running && ms < 60000);
-  const pct = T.planMs ? (1 - ms/T.planMs) * 100 : 0;
-  el.ringFill.style.width = Math.max(0, Math.min(100, pct)) + '%';
-  el.goLabel.textContent = T.running ? 'Pause'
-    : (T.remainMs < T.planMs ? 'Resume' : (T.mode === 'patrol' ? 'Start shift' : 'Start break'));
-
-  const label = T.mode === 'patrol' ? 'Patrol' : (T.mode === 'coffee' ? 'Coffee Run' : 'End of Tour');
-  document.title = (T.running || T.remainMs < T.planMs)
-    ? `${txt} — ${label} · Precinct 60`
-    : 'Precinct 60 — Your Tour of Duty';
-
-  el.cycleNum.textContent = (S.cycle % S.settings.cycle) + 1;
-  el.doneToday.textContent = shiftsOn(dayKey(Date.now()));
-  el.cycleTotal.textContent = S.settings.cycle;
-  $('#tabLenPatrol').textContent = S.settings.patrol + ' min';
-  $('#tabLenCoffee').textContent = S.settings.coffee + ' min';
-  $('#tabLenTour').textContent   = S.settings.tour + ' min';
-}
-
-function assignPost(){
-  const list = window.PRECINCTS || [];
-  const p = list[Math.floor(Math.random()*list.length)];
-  if(p){ S.post = p.code; paintPost(); if(mapReady) paintMapState(); }
-}
-function paintPost(){
-  const p = (window.PRECINCTS||[]).find(x => x.code === S.post);
-  el.postLine.innerHTML = p
-    ? `Tonight&rsquo;s post &middot; <b>${p.name}</b> &middot; ${p.boro}`
-    : `Awaiting post assignment &middot; <b>Central</b>`;
-}
-
-function paintStatus(){
-  const h = Math.min(MAX_HOURS, hoursDone());
-  const p = h / MAX_HOURS;
-
-  el.gauges.innerHTML = GAUGES.map(g => {
-    const v = g.from + (g.to - g.from) * p;
-    let txt = g.dp ? v.toFixed(g.dp) : Math.round(v).toString();
-    if(g.comma) txt = Math.round(v).toLocaleString('en-US');
-    const barPct = (g.invert ? p : p) * 100;
-    return `<div class="gauge" style="--gc:${g.color}">
-      <div class="gauge__lbl">${g.label}</div>
-      <div class="gauge__val">${g.prefix||''}${txt}<small>${g.suffix||''}</small></div>
-      <div class="gauge__track"><div class="gauge__bar" style="width:${barPct.toFixed(1)}%"></div></div>
-      <div class="gauge__note">${g.note}</div>
-    </div>`;
-  }).join('');
-
-  const c = casesOpen();
-  el.casesDone.textContent = c;
-  el.caseFill.style.width = (c/MAX_HOURS*100).toFixed(1) + '%';
-  el.hoursLine.textContent = fmtHM(S.totalMin) + ' on the job';
-  const toNext = 60 - (S.totalMin % 60);
-  el.nextCaseLine.textContent = c >= MAX_HOURS
-    ? 'Every file is open. The city is secure.'
-    : toNext + ' min to case file #' + (c+1);
-
-  const r = rankFor(hoursDone());
-  el.rankLabel.textContent = r.name;
-  el.shieldDigits.textContent = r.shield;
-  el.casesUnlockedNum.textContent = c;
-  el.csHours.textContent = fmtHM(S.totalMin);
-}
-
-function paintProgress(){
-  const today = dayKey(Date.now());
-  const mins = focusMinutesOn(today);
-  const goalMin = S.settings.goal * 60;
-  const pct = Math.min(1, mins/goalMin);
-  el.donutFg.style.strokeDashoffset = (327 * (1-pct)).toFixed(1);
-  el.donutVal.textContent = mins >= 60 ? (mins/60).toFixed(mins%60 ? 1 : 0)+'h' : mins+'m';
-  el.donutGoal.textContent = S.settings.goal + 'h';
-  el.tShifts.textContent = shiftsOn(today);
-  el.tFocus.textContent = fmtHM(mins);
-  el.tStreak.textContent = streak() + (streak() === 1 ? ' day' : ' days');
-
-  const v = el.todayVerdict;
-  if(mins === 0){ v.textContent = 'Not started'; v.className = 'pill'; }
-  else if(pct >= 1){ v.textContent = 'Goal met'; v.className = 'pill is-good'; }
-  else { v.textContent = Math.round(pct*100) + '% of goal'; v.className = 'pill'; }
-
-  el.weekBars.innerHTML = buildBars(7);
-  const wk = last(7).reduce((a,b)=>a+b.m,0);
-  el.weekTotal.textContent = fmtHM(wk);
-  el.weekNote.textContent = wk === 0
-    ? 'Nothing logged this week yet. One hour today puts a bar on the board.'
-    : `${fmtHM(wk)} across the last seven days — that's ${(wk/60/7).toFixed(1)} hours a day on average.`;
-}
-
-function last(n){
-  const out = [];
-  const base = new Date(); base.setHours(0,0,0,0);
-  for(let i = n-1; i >= 0; i--){
-    const d = new Date(base); d.setDate(d.getDate()-i);
-    out.push({ d, key:dayKey(d), m:focusMinutesOn(dayKey(d)) });
+function buildSkyline(){
+  const small = innerWidth <= 820, W = small ? 480 : 1440, H = small ? 250 : 400, n = 14, r = rng(small ? 11 : 27);
+  let back = '', front = '', wins = '';
+  const kinds = [5,1,4,3,2,0,5,3,4,1,0,2,5,3];
+  for(let i = 0, x = -10; x < W; i++){            // far towers dip in the middle, so the clock has room
+    const w = W*(.05 + r()*.035), side = Math.abs((x + w/2)/W - .5)*2, k = kinds[i % 14];
+    back += tower(x, w, H*(1 - (.36 + .36*side*(.55 + r()*.45))), H, k); x += w*(.82 + r()*.3);
   }
-  return out;
-}
-function buildBars(n){
-  const days = last(n);
-  const goalMin = S.settings.goal*60;
-  const max = Math.max(goalMin, ...days.map(d=>d.m), 60);
-  const today = dayKey(Date.now());
-  return days.map(d => {
-    const h = d.m ? Math.max(3, d.m/max*100) : 2;
-    const cls = [d.m ? '' : 'is-zero', d.key === today ? 'is-today' : ''].join(' ');
-    const lbl = n > 7
-      ? (d.d.getDate() === 1 || n <= 14 ? d.d.getDate() : '')
-      : ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][d.d.getDay()];
-    return `<div class="bar ${d.m >= goalMin ? 'is-goal' : ''}">
-      <div class="bar__val">${d.m ? (d.m>=60 ? (d.m/60).toFixed(1)+'h' : d.m+'m') : ''}</div>
-      <div class="bar__stack"><div class="bar__fill ${cls}" style="height:${h}%"></div></div>
-      <div class="bar__lbl">${lbl}</div>
-    </div>`;
-  }).join('');
-}
-
-/* ------------------------------------------------------------- memo book */
-function paintMemo(){
-  el.memoList.innerHTML = S.tasks.map(t => `
-    <li class="memoitem ${t.done?'is-done':''} ${S.activeTask===t.id?'is-active':''}" data-id="${t.id}">
-      <button class="memoitem__chk" data-act="done" aria-label="Mark finished">
-        <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l6 6L20 5"/></svg>
-      </button>
-      <span class="memoitem__txt">${esc(t.txt)}</span>
-      <span class="memoitem__pips"><b>${t.done_p||0}</b>/${t.est}</span>
-      <button class="memoitem__go" data-act="focus">${S.activeTask===t.id?'On it':'Work on'}</button>
-      <button class="memoitem__del" data-act="del" aria-label="Delete">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>
-      </button>
-    </li>`).join('');
-  const done = S.tasks.reduce((a,t)=>a+(t.done_p||0),0);
-  const est  = S.tasks.reduce((a,t)=>a+t.est,0);
-  el.memoEst.textContent = `${done} / ${est} shifts`;
-}
-function esc(s){
-  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-}
-
-/* ---------------------------------------------------------------- mascot */
-let buddyMood = 'idle';
-function buddySay(mood){
-  buddyMood = mood || buddyMood;
-  const pool = BUDDY[buddyMood] || BUDDY.idle;
-  el.buddyText.innerHTML = pool[Math.floor(Math.random()*pool.length)];
-}
-function cheer(){
-  el.buddyImg.classList.remove('is-cheer');
-  void el.buddyImg.offsetWidth;
-  el.buddyImg.classList.add('is-cheer');
-}
-
-/* ---------------------------------------------------------------- toasts */
-function toast(kind, title, msg){
-  const d = document.createElement('div');
-  d.className = 'toast toast--' + kind;
-  d.innerHTML = `<b>${esc(title)}</b><span>${esc(msg)}</span>`;
-  el.toaster.appendChild(d);
-  setTimeout(() => { d.classList.add('is-out'); setTimeout(()=>d.remove(), 320); }, 5200);
-}
-
-/* ============================================================
-   CASE FILES
-   ============================================================ */
-let caseFilter = { q:'', era:'all' };
-
-function paintCases(freshId){
-  const open = casesOpen();
-  const eras = ['all', ...Array.from(new Set(CASE_FILES.map(c=>c.era)))];
-  if(!$('#eraChips').children.length){
-    $('#eraChips').innerHTML = eras.map(e =>
-      `<button class="chip ${e==='all'?'is-on':''}" data-era="${esc(e)}">${e==='all'?'All eras':esc(e.replace(/\s*\(.*\)/,''))}</button>`
-    ).join('');
-  }
-
-  const q = caseFilter.q.toLowerCase();
-  const list = CASE_FILES.filter(c => {
-    if(caseFilter.era !== 'all' && c.era !== caseFilter.era) return false;
-    if(!q) return true;
-    return (c.title + ' ' + c.category + ' ' + c.era + ' ' + (c.year||'')).toLowerCase().includes(q);
-  });
-
-  el.caseGrid.innerHTML = list.map(c => {
-    const unlocked = c.id <= open;
-    if(!unlocked){
-      return `<div class="folder folder--locked">
-        <div class="folder__top"><span class="folder__no">FILE ${String(c.id).padStart(2,'0')}</span>
-          <span class="folder__cat">${esc(c.category)}</span></div>
-        <div class="folder__body">
-          <h3 class="folder__title">Sealed</h3>
-          <p class="folder__hook">${esc(c.hook)}</p>
-          <div class="folder__foot"><span class="folder__lock">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 018 0v3"/></svg>
-            Unlocks at ${c.id}h</span></div>
-        </div></div>`;
+  const bx = W*.2, by = H*.4, bw = W*.02, deck = H*.8, far = W*.42;
+  const bridge = small ? '' : `<path class="sk-back" d="M${bx} ${by}h${bw}v${H-by}h${-bw}zM${far} ${by}h${bw}v${H-by}h${-bw}zM0 ${deck}H${W*.62}v7H0z"/><path class="sk-line" d="M0 ${deck}Q${bx*.6} ${deck*.92} ${bx+bw/2} ${by+4}Q${(bx+far)/2} ${deck*1.09} ${far+bw/2} ${by+4}Q${far+W*.06} ${deck*.92} ${W*.62} ${deck}"/>`;
+  const ws = Array.from({ length:n }, () => .8 + r()*.45), sum = ws.reduce((a, b) => a + b, 0);
+  let x = 0;
+  ws.forEach((q, i) => {
+    const w = q/sum*W + 1, top = H*(1 - (.24 + r()*.22)), k = kinds[(i*5 + 3) % 14], cw = w*.2, ch = Math.min(cw*1.35, (H - top)/4.9);
+    front += tower(x, w, top, H, k === 1 || k === 2 ? 5 : k);
+    for(let j = 0; j < 6; j++){
+      const id = order[i*6 + j] + 1;
+      wins += `<rect class="win" data-win="${id}" x="${(x + w*(j % 2 ? .57 : .23)).toFixed(1)}" y="${(top + ch*.6 + Math.floor(j/2)*ch*1.32).toFixed(1)}" width="${cw.toFixed(1)}" height="${ch.toFixed(1)}"/>`;
     }
-    return `<button class="folder folder--open ${freshId===c.id?'is-fresh':''}" data-case="${c.id}">
-      <div class="folder__top"><span class="folder__no">FILE ${String(c.id).padStart(2,'0')}</span>
-        <span class="folder__cat">${esc(c.category)}</span></div>
-      <div class="folder__body">
-        <h3 class="folder__title">${esc(c.title)}</h3>
-        <p class="folder__hook">${esc(c.hook)}</p>
-        <div class="folder__foot"><span>${c.year||''}</span><span>Read file &rarr;</span></div>
-      </div>
-      <span class="stamp">Case Closed</span>
-      <div class="folder__thumb" style="background-image:url('${c.img}')"></div>
-    </button>`;
-  }).join('') || `<p style="color:var(--txt-3);grid-column:1/-1;padding:26px 0">No files match that search.</p>`;
+    x += w - 1;
+  });
+  $('#skyline').innerHTML = `<svg viewBox="0 0 ${W} ${H}" aria-hidden="true"><path class="sk-back" d="${back}"/>${bridge}<path class="sk-front" d="${front}"/>${wins}</svg>`;
+  paintWindows();
 }
-
-function announceCase(id){
-  const c = CASE_FILES.find(x => x.id === id);
-  if(!c) return;
-  Audio_.play('unlock');
-  toast('good','Case file unsealed', `#${id} — ${c.title}`);
-  if($('#view-cases').classList.contains('is-on')) paintCases(id);
-}
-
-let openCaseId = null;
-function openCase(id){
-  const c = CASE_FILES.find(x => x.id === id);
-  if(!c || id > casesOpen() || id < 1) return;
-  openCaseId = id;
-  if(!S.readCases.includes(id)){ S.readCases.push(id); save(); paintCompstat(); }
-  const open = casesOpen();
-  const box = $('#caseModalBox');
-  box.innerHTML = `
-    <button class="cf__close" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
-    <div class="cf__hero" style="background-image:url('${c.img}')"></div>
-    <div class="cf__head">
-      <div class="cf__meta"><span>File ${String(c.id).padStart(2,'0')}</span><em>${esc(c.category)}</em>${c.year?`<span style="background:transparent;color:var(--navy-700);padding:0">${c.year}</span>`:''}</div>
-      <h2 class="cf__title">${esc(c.title)}</h2>
-      <p class="cf__era">${esc(c.era)}</p>
-    </div>
-    <div class="cf__body">
-      <div class="cf__sec"><h4>Background <i>How it began</i></h4><p>${esc(c.background)}</p></div>
-      <div class="cf__sec"><h4>The Incident <i>What happened</i></h4><p>${esc(c.incident)}</p></div>
-      <div class="cf__sec"><h4>The Investigation <i>The police work</i></h4><p>${esc(c.investigation)}</p></div>
-      <div class="cf__sec"><h4>The Aftermath <i>What changed</i></h4><p>${esc(c.aftermath)}</p></div>
-      <div class="cf__foot">
-        <span>NYPD Chronicles &middot; File ${c.id} of 50</span>
-        <div class="cf__nav">
-          <button data-nav="-1" ${id<=1?'disabled':''}>&larr; Previous</button>
-          <button data-nav="1" ${id>=open?'disabled':''}>Next &rarr;</button>
-        </div>
-      </div>
-    </div>`;
-  const modal = $('#caseModal');
-  modal.hidden = false;
-  document.body.style.overflow = 'hidden';
-  box.scrollTop = 0;
-  box.querySelector('.cf__close').onclick = closeCase;
-  box.querySelectorAll('[data-nav]').forEach(b => {
-    b.onclick = () => openCase(id + Number(b.dataset.nav));
+function paintWindows(fresh){
+  const o = open_();
+  $$('.win').forEach(w => {
+    const id = +w.dataset.win;
+    w.classList.toggle('is-lit', id <= o); w.classList.toggle('is-finest', id > HALF); w.classList.toggle('is-new', id === fresh);
+    w.innerHTML = id <= o ? `<title>${id}. ${esc(fileBy(id).title)}</title>` : '';
   });
 }
-function closeCase(){
-  openCaseId = null;
-  $('#caseModal').hidden = true;
-  document.body.style.overflow = '';
+function silhouettes(){
+  $$('.banner').forEach((b, n) => {
+    const r = rng(90 + n*7), W = 1440, H = 110; let d = '';
+    for(let x = -5, i = n; x < W; i++){ const w = 44 + r()*56; d += tower(x, w, H*(.42 + r()*.44), H, [5,3,4,0,1,5,2,3][i % 8]); x += w - 1; }
+    b.insertAdjacentHTML('beforeend', `<div class="banner__sil" aria-hidden="true"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMax slice" style="height:clamp(46px,7.6vw,110px)"><path d="${d}"/></svg></div>`);
+  });
 }
 
-/* ------------------------------------------------------------- win modal */
-function showWin(){
-  Audio_.play('win');
-  const days = new Set(S.sessions.filter(s=>s.k==='patrol').map(s=>dayKey(s.t))).size;
-  $('#winBox').innerHTML = `
-    <img src="assets/img/nypd-patch.svg" alt="" class="win__patch">
-    <div class="win__kicker">Office of the Mayor &middot; City of New York</div>
-    <h2 class="win__title">City Secured</h2>
-    <p class="win__sub">Fifty hours. Fifty cases. Every file in the room is open, and New York City has recorded its safest year since records began.</p>
-    <div class="win__stats">
-      <div class="win__stat"><b>50</b><i>Cases closed</i></div>
-      <div class="win__stat"><b>99.4</b><i>Safety index</i></div>
-      <div class="win__stat"><b>100%</b><i>Integrity</i></div>
-      <div class="win__stat"><b>${days}</b><i>Days on duty</i></div>
-    </div>
-    <p class="win__note">The Commissioner's office notes for the record that not one hour of this was luck. You sat down, you started the clock, and you came back the next day. That is the entire method, and it works on anything.<br><br>Your rank is <b style="color:var(--gold)">Police Commissioner</b>. The timer keeps running as long as you need it.</p>
-    <button class="solidbtn" id="winClose">Back to duty</button>`;
-  $('#winModal').hidden = false;
-  document.body.style.overflow = 'hidden';
-  $('#winClose').onclick = () => { $('#winModal').hidden = true; document.body.style.overflow=''; };
+/* ---------- painting ---------- */
+let lastText = '';
+function paintMode(){
+  document.body.dataset.mode = T.mode; document.body.classList.toggle('is-running', T.running);
+  $$('.mtab').forEach(b => { const on = b.dataset.mode === T.mode; b.classList.toggle('is-on', on); b.setAttribute('aria-selected', on); });
+}
+function paintClock(){
+  const ms = left(), txt = clockText(ms), fresh = !T.running && T.remainMs >= T.planMs;
+  $('#scene').style.setProperty('--p', T.planMs ? Math.min(1, 1 - ms/T.planMs).toFixed(4) : 0);
+  $('#goLabel').textContent = T.running ? 'Pause' : !fresh ? 'Continue' : T.mode === 'patrol' ? 'Start patrol' : 'Start break';
+  document.title = fresh ? 'Precinct 60: Study hard, light up New York' : `${txt} ${T.mode === 'patrol' ? 'Patrol' : 'Break'} | Precinct 60`;
+  if(txt === lastText) return; lastText = txt;
+  const c = $('#clockDigits'); c.classList.toggle('is-long', txt.length > 5);
+  c.innerHTML = txt.split('').map(x => `<span${x === ':' ? ' class="c"' : ''}>${x}</span>`).join('');
+}
+function paintMeta(){
+  $('#tabLenPatrol').textContent = S.settings.patrol; $('#tabLenCoffee').textContent = S.settings.coffee; $('#tabLenTour').textContent = S.settings.tour;
+  $('#cycleNum').textContent = S.cycle % S.settings.cycle + 1; $('#cycleTotal').textContent = S.settings.cycle;
+}
+function newPost(){ const p = PRECINCTS[Math.floor(Math.random()*PRECINCTS.length)]; S.post = p.code; paintPost(); if(mapReady) paintMap(); }
+function paintPost(){ const p = PRECINCTS.find(x => x.code === S.post); $('#postLine').textContent = p ? `Your post: ${p.name}, ${p.boro}` : ''; }
+
+const WORDS = [[84,'the best in the world'],[67,'the pride of America'],[50,'safe and proud'],[36,'standing tall'],[24,'getting stronger'],[10,'waking up'],[1,'starting to trust you'],[0,'waiting for you']];
+function paintCity(){
+  const o = open_(), p = Math.min(1, hours()/GOAL), next = 60 - S.totalMin % 60;
+  $('#gauges').innerHTML = GAUGES.map(g => {
+    const v = g.from + (g.to - g.from)*p, t = g.comma ? Math.round(v).toLocaleString('en-US') : v.toFixed(g.dp);
+    return `<div class="g"><b>${g.prefix || ''}${t}${g.suffix ? `<small>${g.suffix}</small>` : ''}</b><span>${g.label}</span></div>`;
+  }).join('');
+  $('#cityWord').textContent = WORDS.find(w => o >= w[0])[1];
+  $('#casesDone').textContent = o; $('#caseFill').style.width = p*100 + '%'; $('#hoursLine').textContent = fmt(S.totalMin) + ' on the job';
+  $('#nextCaseLine').textContent = o >= GOAL ? 'Every window is lit' : `${next} min to file ${o + 1}`;
+  const r = rankFor(hours()); $('#rankLabel').textContent = r.name; $('#shieldDigits').textContent = r.shield; $('#csHours').textContent = fmt(S.totalMin);
+  $('#chCases').textContent = `${Math.min(o, HALF)} of 50 open`; $('#chFinest').textContent = `${Math.max(0, o - HALF)} of 34 open`;
+
+  const f = o < GOAL ? fileBy(o + 1) : null, l = o ? fileBy(o) : null;
+  $('#upNext').innerHTML = (f ? `<div class="upnext__card ${f.id > HALF ? 'is-finest' : ''}"><span class="upnext__n" aria-hidden="true">${f.id}</span><p>Next file: ${esc(f.tag)}</p><h2>${esc(f.hook)}</h2><div class="meter"><div style="width:${(60 - next)/60*100}%"></div></div><p>${next} minutes to go</p></div>`
+    : `<div class="upnext__card"><span class="upnext__n" aria-hidden="true">84</span><h2>You opened every file in the room.</h2><p>The timer is yours for as long as you want it.</p></div>`)
+    + (l ? `<button class="upnext__last" data-case="${l.id}">${picture(l, '')}<span><i>Latest file</i><b>${esc(l.title)}</b></span></button>` : '');
+}
+function bars(n){
+  const days = last(n), goal = S.settings.goal*60, max = Math.max(goal, ...days.map(d => d.m)), today = dayKey(Date.now());
+  return days.map(d => `<div class="bar ${d.m ? 'has' : ''} ${d.m >= goal ? 'is-goal' : ''} ${d.k === today ? 'is-today' : ''}"><em>${d.m ? (d.m >= 60 ? +(d.m/60).toFixed(1) + 'h' : d.m + 'm') : ''}</em><i style="height:${d.m/max*78}%"></i><span>${n > 7 ? d.d.getDate() : ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][d.d.getDay()]}</span></div>`).join('');
+}
+function paintProgress(){
+  const k = dayKey(Date.now()), m = minsOn(k), goal = S.settings.goal*60, wk = last(7).reduce((a, d) => a + d.m, 0), st = streak();
+  $('#donutVal').textContent = fmt(m); $('#donutGoal').textContent = S.settings.goal + 'h'; $('#donutFg').style.width = Math.min(100, m/goal*100) + '%';
+  $('#tShifts').textContent = shiftsOn(k); $('#tStreak').textContent = plural(st, 'day');
+  $('#todayVerdict').textContent = !m ? 'Not started' : m >= goal ? 'Goal reached' : `${Math.round(m/goal*100)}% there`;
+  $('#weekBars').innerHTML = bars(7); $('#weekTotal').textContent = fmt(wk);
+  $('#weekNote').textContent = wk ? `About ${fmt(wk/7)} a day. White bars are days when you reached your goal.` : 'One patrol today puts the first bar on the board.';
+}
+function paintMemo(){
+  $('#memoList').innerHTML = S.tasks.map(t => `<li class="task ${t.done ? 'is-done' : ''} ${S.activeTask === t.id ? 'is-active' : ''}" data-id="${Number(t.id)}">
+    <button class="task__chk" data-act="done" aria-label="${t.done ? 'Mark as not finished' : 'Mark as finished'}"><svg viewBox="0 0 24 24"><path d="M4 12l6 6L20 5"/></svg></button>
+    <span class="task__txt">${esc(t.txt)}</span><span class="task__n">${Number(t.done_p) || 0} of ${plural(Number(t.est) || 1, 'patrol')}</span>
+    <button class="task__go" data-act="focus">${S.activeTask === t.id ? 'Working on it' : 'Work on this'}</button>
+    <button class="task__del" data-act="del" aria-label="Delete task"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></li>`).join('');
+  $('#memoEst').textContent = `${S.tasks.reduce((a, t) => a + (Number(t.done_p) || 0), 0)} of ${plural(S.tasks.reduce((a, t) => a + (Number(t.est) || 0), 0), 'patrol')}`;
+  $('#btnClearDone').hidden = !S.tasks.some(t => t.done);
+}
+function paintAll(fresh){
+  paintMeta(); paintCity(); paintProgress(); paintMemo(); paintPost(); paintWindows(fresh);
+  const v = document.body.dataset.view; if(v === 'cases') paintFiles(fresh); if(v === 'compstat') paintStats();
 }
 
-/* ============================================================
-   PATROL MAP
-   ============================================================ */
-let mapReady = false, mapSel = null, mapBoro = 'All';
-const view = { x:0, y:0, w:1000, h:1000, base:null };
+/* ---------- mascot + messages ---------- */
+let mood = 'idle';
+function say(m){ mood = m || mood; const p = BUDDY[mood], cur = $('#buddyText').textContent; let t; do{ t = p[Math.floor(Math.random()*p.length)]; }while(t === cur && p.length > 1); $('#buddyText').textContent = t; }
+function cheer(){ const i = $('#buddyImg'); i.classList.remove('is-cheer'); void i.offsetWidth; i.classList.add('is-cheer'); }
+function toast(title, msg){
+  const d = document.createElement('div'); d.className = 'toast'; d.innerHTML = `<b>${esc(title)}</b>${esc(msg)}`; $('#toaster').appendChild(d);
+  setTimeout(() => { d.classList.add('is-out'); setTimeout(() => d.remove(), 350); }, 5500);
+}
 
+/* ---------- files ---------- */
+let chapter = 'cases', filter = 'all', query = '';
+function paintChips(){
+  const list = chapter === 'cases' ? Array.from(new Set(CASE_FILES.map(c => c.era))).map(e => [e, e.replace(/\s*\(.*\)/, '')]) : FINEST_SETS.map(s => [s.key, s.name]);
+  $('#eraChips').innerHTML = [['all','All']].concat(list).map(([k, n]) => `<button class="chip ${k === filter ? 'is-on' : ''}" data-era="${esc(k)}">${esc(n)}</button>`).join('');
+  $$('.chapter').forEach(c => c.classList.toggle('is-on', c.dataset.chapter === chapter)); $('#caseNotice').hidden = chapter !== 'cases';
+}
+function card(f, fresh){
+  if(f.id > open_()) return `<div class="card card--shut"><div class="card__b"><span class="big" aria-hidden="true">${f.id}</span><p class="card__h">${esc(f.hook)}</p><span class="card__m"><span>Opens at hour ${f.id}</span></span></div></div>`;
+  return `<button class="card ${f.set === 'case' ? 'card--case' : ''} ${f.id === fresh ? 'is-fresh' : ''}" data-case="${f.id}">${picture(f, 'card__pic')}<span class="card__b"><span class="card__m"><span>File ${f.id}</span><span>${esc(f.year)}</span></span><h3>${esc(f.title)}</h3><span class="card__h">${esc(f.hook)}</span></span></button>`;
+}
+function paintFiles(fresh){
+  paintChips();
+  const q = query.trim().toLowerCase(), o = open_();
+  const list = FILES.filter(f => (chapter === 'cases') === (f.set === 'case') && (filter === 'all' || f.era === filter) && (!q || [f.id <= o ? f.title : '', f.hook, f.tag, f.year].join(' ').toLowerCase().includes(q)));
+  $('#caseGrid').innerHTML = !list.length ? '<p class="empty">No files match. Try another word or choose All.</p>'
+    : chapter === 'cases' ? `<div class="grid grid--mix">${list.map(f => card(f, fresh)).join('')}</div>`
+    : FINEST_SETS.map(s => { const l = list.filter(f => f.set === s.key); return l.length ? `<div class="set"><div class="set__head"><h2>${s.name}</h2><p>${s.line}</p></div><div class="grid grid--${s.key}">${l.map(f => card(f, fresh)).join('')}</div></div>` : ''; }).join('');
+}
+let opener = null, current = null;
+function show(id, box){ if(!opener) opener = document.activeElement; $(id).hidden = false; document.body.style.overflow = 'hidden'; $(id).scrollTop = 0; box.focus({ preventScroll:true }); }
+function hideAll(){
+  ['#caseModal','#winModal','#drawer','#scrim'].forEach(s => $(s).hidden = true); document.body.style.overflow = ''; current = null; stopConfetti();
+  if(opener && opener.isConnected) opener.focus({ preventScroll:true }); opener = null;
+}
+const X = '<button class="x" data-close aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>';
+function openFile(id){
+  if(id < 1 || id > open_()) return;
+  const f = fileBy(id), box = $('#caseModalBox'); current = id;
+  $('#winModal').hidden = true; stopConfetti();
+  if(!S.readCases.includes(id)){ S.readCases.push(id); save(); }
+  box.innerHTML = X + picture(f, 'f__pic' + (f.set === 'case' || f.set === 'people' ? ' f__pic--fit' : ''), true) + `<div class="f__in">
+    <p class="f__meta">File ${id} of ${GOAL} &middot; ${esc(f.tag)}${f.year ? ' &middot; ' + esc(f.year) : ''}</p><h2>${esc(f.title)}</h2><p class="f__hook">${esc(f.hook)}</p>
+    ${f.sections.map(s => `<section><h3>${esc(s[0])}</h3><p>${esc(s[1]).replace(/\*([^*]+)\*/g, '<em>$1</em>')}</p></section>`).join('')}
+    ${f.lesson ? `<div class="f__lesson"><b>For your next hour</b><p>${esc(f.lesson)}</p></div>` : ''}
+    ${f.src || f.credit ? `<p class="f__src">${f.credit ? `Photo: ${esc(f.credit)}. ` : ''}${f.src ? `Read more: <a href="${esc(f.src[1])}" target="_blank" rel="noopener">${esc(f.src[0])}</a>` : ''}</p>` : ''}
+    <div class="f__nav"><button class="btn btn--navy" data-nav="-1" ${id <= 1 ? 'disabled' : ''}>Previous</button><button class="btn btn--navy" data-nav="1" ${id >= open_() ? 'disabled' : ''}>Next</button></div></div>`;
+  show('#caseModal', box);
+}
+function reveal(id){
+  const f = fileBy(id), box = $('#winBox'); hideAll(); setTimeout(() => Snd.play('unlock', .8), 1600);
+  box.className = 'modal__box modal__box--win modal__box--reveal';
+  box.innerHTML = X + picture(f, 'f__pic', true) + `<div class="w"><p style="margin:0 0 8px">File ${id} is open</p><h2>${esc(f.title)}</h2><p>${esc(f.hook)}</p><div class="w__btns"><button class="btn btn--navy" data-case="${id}">Read it now</button><button class="btn btn--line" style="margin:0" data-close>Later</button></div></div>`;
+  show('#winModal', box);
+}
+function milestone(n){
+  const box = $('#winBox'), days = dayset().size; hideAll(); box.className = 'modal__box modal__box--win';
+  box.innerHTML = X + (n === GOAL
+    ? `<img src="${fileBy(84).img}" alt="Fireworks over Times Square"><div class="w"><h2>The best city in the world</h2><p>84 hours. 84 true stories. Every window in the skyline is lit, the streets are safe, and the department works with skill and honesty. You did this in ${plural(days, 'day')}, one hour at a time. Congratulations, Commissioner.</p><div class="w__btns"><button class="btn btn--navy" data-case="84">Read the last file</button><button class="btn btn--line" style="margin:0" data-close>Back to the timer</button></div></div>`
+    : `<img src="${fileBy(51).img}" alt="Officers climbing a bridge at sunrise"><div class="w"><h2>All fifty cases, done</h2><p>The case room is complete. Now meet the people behind the badge: 34 new stories about special units, pioneers, famous gear and the biggest days in New York. The windows you light next will be blue.</p><div class="w__btns"><button class="btn btn--navy" data-close>Start The Finest</button><button class="btn btn--line" style="margin:0" data-case="50">Read file 50</button></div></div>`);
+  show('#winModal', box); setTimeout(() => Snd.play('win'), 1500); confetti();
+}
+let conf = null;
+function stopConfetti(){ cancelAnimationFrame(conf); conf = null; const c = $('#confetti'); c.width = c.width; }
+function confetti(){
+  if(S.settings.noMotion || matchMedia('(prefers-reduced-motion:reduce)').matches) return;
+  const c = $('#confetti'), x = c.getContext('2d'), col = ['#f9ab22','#3dc0e8','#fdeccb','#c8203a','#fff']; c.width = innerWidth; c.height = innerHeight;
+  const P = Array.from({ length:170 }, () => ({ x:Math.random()*c.width, y:-Math.random()*c.height, v:2 + Math.random()*3.5, s:5 + Math.random()*9, a:Math.random()*6, c:col[Math.floor(Math.random()*5)] })), end = performance.now() + 9000;
+  (function f(t){ x.clearRect(0, 0, c.width, c.height); P.forEach(p => { p.y += p.v; p.a += .06; p.x += Math.sin(p.a)*1.2; if(p.y > c.height && t < end) p.y = -20; x.save(); x.translate(p.x, p.y); x.rotate(p.a); x.fillStyle = p.c; x.fillRect(-p.s/2, -p.s/4, p.s, p.s/2); x.restore(); }); if(t < end + 5000) conf = requestAnimationFrame(f); })(performance.now());
+}
+
+/* ---------- map ---------- */
+let mapReady = false, sel = null, boro = 'All', svg = null, base, V;
 function buildMap(){
   if(mapReady) return;
-  const vb = (window.MAP_VIEWBOX || '0 0 1000 1000').split(' ').map(Number);
-  view.base = { x:vb[0], y:vb[1], w:vb[2], h:vb[3] };
-  Object.assign(view, view.base);
-
-  const byCode = {};
-  (window.PRECINCTS||[]).forEach(p => byCode[p.code] = p);
-
-  const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
-  svg.setAttribute('viewBox', window.MAP_VIEWBOX);
-  svg.setAttribute('role','img');
-  svg.setAttribute('aria-label','Map of the 78 NYPD precincts');
-  const gShapes = document.createElementNS('http://www.w3.org/2000/svg','g');
-  const gLabels = document.createElementNS('http://www.w3.org/2000/svg','g');
-
-  (window.MAP_SHAPES||[]).forEach(s => {
-    const path = document.createElementNS('http://www.w3.org/2000/svg','path');
-    path.setAttribute('d', s.d);
-    path.setAttribute('class','prec');
-    path.dataset.code = s.code;
-    const p = byCode[s.code];
-    path.innerHTML = `<title>${p ? p.name + ' — ' + p.boro : 'Precinct ' + s.code}</title>`;
-    gShapes.appendChild(path);
-
-    const t = document.createElementNS('http://www.w3.org/2000/svg','text');
-    t.setAttribute('x', s.cx); t.setAttribute('y', s.cy + 3);
-    t.setAttribute('class','preclbl'); t.dataset.code = s.code;
-    t.textContent = s.code;
-    gLabels.appendChild(t);
+  const [x, y, w, h] = MAP_VIEWBOX.split(' ').map(Number); base = { x, y, w, h }; V = Object.assign({}, base);
+  $('#mapStage').insertAdjacentHTML('afterbegin', `<svg role="img" aria-label="Map of New York police precincts"><g>${MAP_SHAPES.map(s => `<path class="prec" data-code="${s.code}" d="${s.d}"><title>${esc((PRECINCTS.find(p => p.code === s.code) || {}).name)}</title></path>`).join('')}</g><g class="preclbls">${MAP_SHAPES.map(s => `<text class="preclbl" data-l="${s.code}" x="${s.cx}" y="${s.cy}" dy=".35em">${s.code}</text>`).join('')}</g></svg>`);
+  svg = $('#mapStage svg');
+  const pts = new Map(); let moved = 0, pinch = 0; const stage = $('#mapStage');
+  const scale = () => { const r = svg.getBoundingClientRect(); return { r, k:Math.max(V.w/r.width, V.h/r.height) }; };
+  svg.addEventListener('pointerdown', e => { pts.set(e.pointerId, { x:e.clientX, y:e.clientY }); if(pts.size === 1) moved = 0; pinch = 0; stage.classList.add('is-drag'); });
+  addEventListener('pointermove', e => {
+    const p = pts.get(e.pointerId); if(!p) return; const { k } = scale();
+    if(pts.size === 1){ const dx = e.clientX - p.x, dy = e.clientY - p.y; moved += Math.abs(dx) + Math.abs(dy); V.x -= dx*k; V.y -= dy*k; view(); }
+    p.x = e.clientX; p.y = e.clientY;
+    if(pts.size === 2){ const [a, b] = Array.from(pts.values()), d = Math.hypot(a.x - b.x, a.y - b.y); moved = 99; if(pinch) zoom(pinch/d, (a.x + b.x)/2, (a.y + b.y)/2); pinch = d; }
   });
-  gLabels.setAttribute('class','preclbls');
-  svg.appendChild(gShapes); svg.appendChild(gLabels);
-  el.mapStage.insertBefore(svg, el.mapStage.firstChild);
-
-  svg.addEventListener('click', e => {
-    const p = e.target.closest('.prec');
-    if(p) selectPrecinct(p.dataset.code);
-  });
-
-  /* pan + zoom */
-  let drag = null;
-  const pt = e => ({ x:(e.touches?e.touches[0]:e).clientX, y:(e.touches?e.touches[0]:e).clientY });
-  const down = e => {
-    drag = Object.assign(pt(e), { vx:view.x, vy:view.y, moved:false });
-    el.mapStage.classList.add('is-drag');
-  };
-  const move = e => {
-    if(!drag) return;
-    const q = pt(e), r = svg.getBoundingClientRect();
-    const dx = (q.x - drag.x) * (view.w / r.width);
-    const dy = (q.y - drag.y) * (view.h / r.height);
-    if(Math.abs(q.x-drag.x) + Math.abs(q.y-drag.y) > 4) drag.moved = true;
-    view.x = drag.vx - dx; view.y = drag.vy - dy;
-    applyView(svg);
-    if(e.cancelable) e.preventDefault();
-  };
-  const up = () => { drag = null; el.mapStage.classList.remove('is-drag'); };
-  svg.addEventListener('mousedown', down);
-  window.addEventListener('mousemove', move);
-  window.addEventListener('mouseup', up);
-  svg.addEventListener('touchstart', down, {passive:true});
-  svg.addEventListener('touchmove', move, {passive:false});
-  svg.addEventListener('touchend', up);
-  svg.addEventListener('wheel', e => {
-    e.preventDefault();
-    const r = svg.getBoundingClientRect();
-    const fx = (e.clientX - r.left)/r.width, fy = (e.clientY - r.top)/r.height;
-    zoomAt(svg, fx, fy, e.deltaY > 0 ? 1.16 : 1/1.16);
-  }, {passive:false});
-
-  /* borough filter */
-  const boros = ['All', ...Array.from(new Set((window.PRECINCTS||[]).map(p=>p.boro)))];
-  el.boroSwitch.innerHTML = boros.map(b =>
-    `<button class="chip ${b==='All'?'is-on':''}" data-boro="${esc(b)}">${esc(b)}</button>`).join('');
-  el.boroSwitch.addEventListener('click', e => {
-    const b = e.target.closest('[data-boro]');
-    if(!b) return;
-    mapBoro = b.dataset.boro;
-    $$('#boroSwitch .chip').forEach(c => c.classList.toggle('is-on', c === b));
-    paintMapState(); paintPrecList();
-  });
-
-  mapReady = true;
-  paintMapState();
-  paintPrecList();
-}
-function applyView(svg){
-  svg = svg || el.mapStage.querySelector('svg');
-  if(!svg) return;
-  svg.setAttribute('viewBox', `${view.x} ${view.y} ${view.w} ${view.h}`);
-  /* SVG text scales with the viewBox, so the font size has to shrink in step
-     with the zoom to keep the numbers legible rather than enormous. */
-  const g = svg.querySelector('.preclbls');
-  if(g){
-    const k = view.w / view.base.w;
-    g.style.fontSize = (9 * k).toFixed(2) + 'px';
-    g.style.strokeWidth = (2.4 * k).toFixed(2) + 'px';
+  const up = e => { pts.delete(e.pointerId); pinch = 0; if(!pts.size) stage.classList.remove('is-drag'); }; addEventListener('pointerup', up); addEventListener('pointercancel', up);
+  svg.addEventListener('click', e => { const p = e.target.closest('.prec'); if(p && moved < 8) pick(p.dataset.code); });
+  svg.addEventListener('wheel', e => { e.preventDefault(); zoom(e.deltaY > 0 ? 1.15 : 1/1.15, e.clientX, e.clientY); }, { passive:false });
+  function zoom(k, cx, cy){
+    const { r, k:s } = scale(), fx = (cx - r.left - r.width/2)*s, fy = (cy - r.top - r.height/2)*s, w2 = Math.max(base.w*.08, Math.min(base.w*1.2, V.w*k)); k = w2/V.w;
+    const mx = V.x + V.w/2 + fx, my = V.y + V.h/2 + fy; V.w *= k; V.h *= k; V.x = mx - fx*k - V.w/2; V.y = my - fy*k - V.h/2; view();
   }
+  const mid = k => { const r = svg.getBoundingClientRect(); zoom(k, r.left + r.width/2, r.top + r.height/2); };
+  $('#zoomIn').onclick = () => mid(1/1.5); $('#zoomOut').onclick = () => mid(1.5); $('#btnMapReset').onclick = () => { V = Object.assign({}, base); view(); };
+  $('#boroSwitch').innerHTML = ['All'].concat(Array.from(new Set(PRECINCTS.map(p => p.boro)))).map(b => `<button class="chip" data-boro="${b}">${b}</button>`).join('');
+  $('#boroSwitch').onclick = e => { const b = e.target.closest('[data-boro]'); if(b){ boro = b.dataset.boro; frame(MAP_SHAPES.filter(s => boro === 'All' || PRECINCTS.some(p => p.code === s.code && p.boro === boro)).map(s => s.code)); paintMap(); paintList(); } };
+  mapReady = true; view(); paintMap(); paintList();
 }
-function zoomAt(svg, fx, fy, k){
-  const nw = Math.max(view.base.w*0.08, Math.min(view.base.w*1.4, view.w*k));
-  const nh = nw * (view.base.h/view.base.w);
-  view.x += (view.w - nw)*fx;
-  view.y += (view.h - nh)*fy;
-  view.w = nw; view.h = nh;
-  applyView(svg);
+function frame(codes){
+  if(boro === 'All'){ V = Object.assign({}, base); return view(); }
+  let a = 1e9, b = 1e9, c = -1e9, d = -1e9; codes.forEach(k => { const g = $(`.prec[data-code="${k}"]`).getBBox(); a = Math.min(a, g.x); b = Math.min(b, g.y); c = Math.max(c, g.x + g.width); d = Math.max(d, g.y + g.height); });
+  const w = Math.max(c - a, (d - b)*base.w/base.h)*1.08; V = { w, h:w*base.h/base.w, x:(a + c)/2 - w/2, y:(b + d)/2 - w*base.h/base.w/2 }; view();
 }
-function paintMapState(){
-  $$('.prec').forEach(p => {
-    const code = p.dataset.code;
-    const rec = (window.PRECINCTS||[]).find(x => x.code === code);
-    p.classList.toggle('is-post', code === S.post);
-    p.classList.toggle('is-sel', code === mapSel);
-    p.classList.toggle('is-dim', mapBoro !== 'All' && (!rec || rec.boro !== mapBoro));
-  });
+function view(){ svg.setAttribute('viewBox', `${V.x} ${V.y} ${V.w} ${V.h}`); const r = svg.getBoundingClientRect(), k = Math.max(V.w/(r.width || 1), V.h/(r.height || 1)); $('.preclbls').style.fontSize = Math.min(13, 9 + 4*(1 - V.w/base.w))*k + 'px'; }
+function paintMap(){
+  $$('#boroSwitch .chip').forEach(c => c.classList.toggle('is-on', c.dataset.boro === boro));
+  $$('.prec').forEach(p => { const c = p.dataset.code, r = PRECINCTS.find(x => x.code === c); p.classList.toggle('is-post', c === S.post); p.classList.toggle('is-sel', c === sel); p.classList.toggle('is-dim', boro !== 'All' && r && r.boro !== boro); });
+  $$('.preclbl').forEach(l => l.classList.toggle('on', l.dataset.l === S.post || l.dataset.l === sel));
 }
-function paintPrecList(){
-  const q = ($('#precSearch').value || '').toLowerCase();
-  const groups = {};
-  (window.PRECINCTS||[]).forEach(p => {
-    if(mapBoro !== 'All' && p.boro !== mapBoro) return;
-    if(q && !(p.name + ' ' + p.hoods.join(' ') + ' ' + p.boro).toLowerCase().includes(q)) return;
-    (groups[p.boro] = groups[p.boro] || []).push(p);
-  });
-  el.precList.innerHTML = Object.entries(groups).map(([b, list]) =>
-    `<div class="precgroup">${esc(b)}</div>` + list.map(p =>
-      `<button class="precrow ${p.code===mapSel?'is-on':''}" data-code="${p.code}">
-        <b>${esc(p.name)}</b><i>${esc(p.hoods.slice(0,3).join(' \u00b7 '))}</i></button>`
-    ).join('')).join('') || '<p style="padding:16px;color:var(--txt-3);font-size:13px">Nothing matches that search.</p>';
+function paintList(){
+  const q = $('#precSearch').value.trim().toLowerCase(), g = {};
+  PRECINCTS.forEach(p => { if((boro === 'All' || p.boro === boro) && (!q || [p.name, p.boro].concat(p.hoods).join(' ').toLowerCase().includes(q))) (g[p.boro] = g[p.boro] || []).push(p); });
+  $('#precList').innerHTML = Object.entries(g).map(([b, l]) => `<div class="precgroup">${b}</div>` + l.map(p => `<button class="precrow ${p.code === sel ? 'is-on' : ''}" data-code="${p.code}"><b>${esc(p.name)}</b><i>${esc(p.hoods.slice(0, 3).join(', '))}</i></button>`).join('')).join('') || '<p class="empty">Nothing matches. Try a neighborhood, like Harlem.</p>';
 }
-function selectPrecinct(code){
-  mapSel = code;
-  const p = (window.PRECINCTS||[]).find(x => x.code === code);
-  if(!p) return;
-  if(!S.visited.includes(code)){ S.visited.push(code); save(); paintCompstat(); }
-  paintMapState(); paintPrecList();
-
-  const d = el.precDetail;
-  d.hidden = false;
-  d.innerHTML = `
-    <div class="pd__top">
-      <div style="display:flex;gap:16px;align-items:flex-start">
-        <div class="pd__no">${esc(p.code || '—')}</div>
-        <div><div class="pd__name">${esc(p.name)}</div><div class="pd__boro">${esc(p.boro)}</div></div>
-      </div>
-      <button class="ghostbtn sm pd__close">Close</button>
-    </div>
-    <div class="pd__hoods">${p.hoods.map(h=>`<span class="pd__hood">${esc(h)}</span>`).join('')}</div>
-    <div class="pd__body">${p.desc.map(x=>`<p>${esc(x)}</p>`).join('')}</div>
-    ${!(window.MAP_SHAPES||[]).some(s=>s.code===p.code)
-      ? `<p class="pd__flag">This command is newer than the boundary data behind the map, so it has no shape to highlight yet. Everything written above still applies.</p>` : ''}`;
-  d.querySelector('.pd__close').onclick = () => { d.hidden = true; mapSel = null; paintMapState(); paintPrecList(); };
-  d.scrollIntoView({ behavior:'smooth', block:'nearest' });
-
-  const shape = (window.MAP_SHAPES||[]).find(s => s.code === code);
-  const svg = el.mapStage.querySelector('svg');
-  if(shape && svg){
-    view.w = view.base.w * 0.22;
-    view.h = view.base.h * 0.22;
-    view.x = shape.cx - view.w/2;
-    view.y = shape.cy - view.h/2;
-    applyView(svg);
-  }
+function pick(code){
+  const p = PRECINCTS.find(x => x.code === code); if(!p) return; sel = code; if(!S.visited.includes(code)){ S.visited.push(code); save(); }
+  const s = MAP_SHAPES.find(x => x.code === code), d = $('#precDetail');
+  if(s){ V.w = base.w*.3; V.h = base.h*.3; V.x = s.cx - V.w/2; V.y = s.cy - V.h/2; view(); }
+  paintMap(); $$('.precrow').forEach(r => r.classList.toggle('is-on', r.dataset.code === code));
+  d.hidden = false; d.innerHTML = `<button class="x" id="pdClose" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button><h2>${esc(p.name)}</h2><p class="sub">${esc(p.boro)}: ${esc(p.hoods.join(', '))}</p>${p.desc.map(t => `<p>${esc(t)}</p>`).join('')}${s ? '' : '<p class="small">This precinct is newer than our map data, so it has no shape on the map yet.</p>'}`;
+  $('#pdClose').onclick = () => { d.hidden = true; sel = null; paintMap(); paintList(); };
+  d.scrollIntoView({ behavior:S.settings.noMotion ? 'auto' : 'smooth', block:'nearest' });
 }
 
-/* ============================================================
-   COMPSTAT
-   ============================================================ */
-function paintCompstat(){
-  const h = hoursDone();
-  const wk = last(7).reduce((a,b)=>a+b.m,0);
-  const prevWk = (() => {
-    let m = 0; const base = new Date(); base.setHours(0,0,0,0);
-    for(let i = 13; i >= 7; i--){ const d = new Date(base); d.setDate(d.getDate()-i); m += focusMinutesOn(dayKey(d)); }
-    return m;
-  })();
-  const delta = prevWk ? Math.round((wk-prevWk)/prevWk*100) : (wk ? 100 : 0);
-  const days = new Set(S.sessions.filter(s=>s.k==='patrol').map(s=>dayKey(s.t))).size;
-
-  el.csKpis.innerHTML = [
-    ['Total on duty', fmtHM(S.totalMin), `${(h/MAX_HOURS*100).toFixed(0)}% of the 50-hour campaign`],
-    ['Cases closed', casesOpen()+' / 50', `${MAX_HOURS-casesOpen()} files still sealed`],
-    ['This week', fmtHM(wk), (delta>=0?'<b>&#9650; '+delta+'%</b>':'&#9660; '+Math.abs(delta)+'%')+' vs last week'],
-    ['Current streak', streak()+'d', 'Best run: '+bestStreak()+' days'],
-    ['Days on duty', days, days ? `Averaging ${fmtHM(S.totalMin/days)} a day` : 'No shifts logged yet'],
-    ['Current rank', rankFor(h).name, 'Shield '+rankFor(h).shield]
-  ].map(([l,v,s]) => `<div class="kpi"><div class="kpi__lbl">${l}</div><div class="kpi__val">${v}</div><div class="kpi__sub">${s}</div></div>`).join('');
-
-  el.bars14.innerHTML = buildBars(14);
-  el.cs14.textContent = fmtHM(last(14).reduce((a,b)=>a+b.m,0));
-
-  el.rankList.innerHTML = RANKS.map((r,i) => {
-    const got = h + 1e-9 >= r.at;
-    const now = rankFor(h).name === r.name;
-    return `<li class="${got?'is-got':''} ${now?'is-now':''}">
-      <span class="ranks__pip">${i+1}</span>
-      <span class="ranks__name">${r.name}</span>
-      <span class="ranks__at">${r.at}h</span></li>`;
-  }).join('');
-
-  const stats = {
-    totalMin:S.totalMin, hours:h, cases:casesOpen(),
-    bestStreak:bestStreak(),
-    bestDayShifts:Math.max(0, ...Array.from(new Set(S.sessions.map(s=>dayKey(s.t)))).map(shiftsOn)),
-    early:S.sessions.some(s => s.k==='patrol' && new Date(s.t).getHours() < 8),
-    late:S.sessions.some(s => s.k==='patrol' && new Date(s.t).getHours() >= 23),
-    read:S.readCases.length, visited:S.visited.length
-  };
-  el.medalGrid.innerHTML = MEDALS.map(m => {
-    const got = !!m.test(stats);
-    return `<div class="medal ${got?'is-got':''}" title="${esc(m.desc)}">
-      <div class="medal__ribbon" style="--a:${m.r[0]};--b:${m.r[1]};--c:${m.r[2]}"></div>
-      <div class="medal__nm">${m.name}</div><div class="medal__ds">${m.desc}</div></div>`;
-  }).join('');
-
-  const rows = S.sessions.slice(-50).reverse();
-  el.logBody.innerHTML = rows.length ? rows.map(s => {
-    const d = new Date(s.t);
-    const label = s.k === 'patrol' ? 'Patrol' : (s.k === 'coffee' ? 'Coffee Run' : 'End of Tour');
-    return `<tr>
-      <td>${d.toLocaleDateString(undefined,{month:'short',day:'numeric'})} ${d.toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit'})}</td>
-      <td class="${s.k==='patrol'?'tagw':'tagb'}">${label}</td>
-      <td>${s.m} min</td>
-      <td>${s.k==='patrol' ? 'Logged' : 'Rested'}</td></tr>`;
-  }).join('') : `<tr><td colspan="4" class="log__empty">Nothing logged yet. Your first finished block shows up here.</td></tr>`;
-  el.logNote.textContent = S.sessions.length > 50
-    ? `Showing the 50 most recent of ${S.sessions.length} blocks.` : 'Every block you have finished.';
+/* ---------- compstat + academy ---------- */
+function paintStats(){
+  const h = hours(), o = open_(), wk = last(7).reduce((a, d) => a + d.m, 0), pw = last(14).slice(0, 7).reduce((a, d) => a + d.m, 0), days = dayset().size, r = rankFor(h), nx = RANKS.find(x => x.at > h), diff = wk - pw;
+  $('#csKpis').innerHTML = [
+    [o + ' of 84','Files open', o >= GOAL ? 'Every window is lit' : `${GOAL - o} to go`], [fmt(wk),'This week', diff === 0 ? 'Same as last week' : `${fmt(Math.abs(diff))} ${diff > 0 ? 'more' : 'less'} than last week`],
+    [plural(streak(),'day'),'Current streak', `Best so far: ${plural(bestStreak(),'day')}`], [days,'Days on duty', days ? `About ${fmt(S.totalMin/days)} each day` : 'Your first day starts with one patrol'],
+    [r.name,'Rank', nx ? `${nx.name} at ${nx.at} hours` : 'You run the department'], [S.readCases.length,'Files read', `${plural(S.visited.length,'precinct')} visited`]
+  ].map(k => `<div class="kpi"><span>${k[1]}</span><b>${esc(k[0])}</b><i>${esc(k[2])}</i></div>`).join('');
+  $('#bars14').innerHTML = bars(14); $('#cs14').textContent = fmt(last(14).reduce((a, d) => a + d.m, 0));
+  $('#rankList').innerHTML = RANKS.map(x => `<li class="${h >= x.at ? 'is-got' : ''} ${x === r ? 'is-now' : ''}"><span>${x.name}</span><span>${x.at}h</span></li>`).join('');
+  const st = { totalMin:S.totalMin, hours:h, cases:o, bestStreak:bestStreak(), bestDayShifts:Math.max(0, ...Array.from(dayset()).map(shiftsOn)), early:patrols().some(s => { const q = new Date(s.t).getHours(); return q >= 4 && q < 8; }), late:patrols().some(s => new Date(s.t).getHours() >= 23), read:S.readCases.length, visited:S.visited.length };
+  $('#medalGrid').innerHTML = MEDALS.map(m => `<div class="medal ${m.test(st) ? 'is-got' : ''}"><div class="rib" style="--a:${m.r[0]};--b:${m.r[1]};--c:${m.r[2]}"></div><b>${m.name}</b><span>${m.desc}</span></div>`).join('');
+  $('#logBody').innerHTML = S.sessions.slice().sort((a, b) => b.t - a.t).slice(0, 30).map(s => { const d = new Date(s.t); return `<tr><td>${d.toLocaleDateString('en-US', { month:'short', day:'numeric' })}, ${d.toLocaleTimeString('en-US', { hour:'numeric', minute:'2-digit' })}</td><td>${s.k === 'patrol' ? 'Patrol' : s.k === 'coffee' ? 'Coffee run' : 'Long break'}</td><td>${Number(s.m)} min</td></tr>`; }).join('') || '<tr><td colspan="3">Nothing yet. Finish one patrol and it will show up here.</td></tr>';
+  $('#logNote').textContent = S.sessions.length > 30 ? `Showing the latest 30 of ${S.sessions.length}.` : '';
 }
-
-/* ============================================================
-   ACADEMY
-   ============================================================ */
 function buildAcademy(){
-  el.videoGrid.innerHTML = VIDEOS.map(v => `
-    <article class="vid">
-      <div class="vid__frame" data-yt="${v.id}">
-        <button class="vid__play" aria-label="Play ${esc(v.title)}">
-          <svg viewBox="0 0 68 48"><path d="M66.5 7.7a8.6 8.6 0 00-6-6C55 0 34 0 34 0S13 0 7.5 1.7a8.6 8.6 0 00-6 6A90 90 0 000 24a90 90 0 001.5 16.3 8.6 8.6 0 006 6C13 48 34 48 34 48s21 0 26.5-1.7a8.6 8.6 0 006-6A90 90 0 0068 24a90 90 0 00-1.5-16.3z" fill="#c8102e"/><path d="M27 34l18-10-18-10z" fill="#fff"/></svg>
-          <span>Play video</span>
-        </button>
-      </div>
-      <div class="vid__meta">
-        <span class="vid__tag">${esc(v.tag)}</span>
-        <h4>${esc(v.title)}</h4>
-        <p>${esc(v.desc)}</p>
-        ${v.warn ? `<p class="vid__warn">Heads up: ${esc(v.warn)}</p>` : ''}
-      </div>
-    </article>`).join('');
-
-  el.videoGrid.addEventListener('click', e => {
-    const btn = e.target.closest('.vid__play');
-    if(!btn) return;
-    const frame = btn.parentElement;
-    const id = frame.dataset.yt;
-    frame.innerHTML = `<iframe src="https://www.youtube-nocookie.com/embed/${id}?autoplay=1&rel=0"
-      title="YouTube video" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-      allowfullscreen loading="lazy" referrerpolicy="strict-origin-when-cross-origin"></iframe>`;
-  });
-
-  el.faqList.innerHTML = FAQ.map(f =>
-    `<details class="faqitem"><summary>${esc(f.q)}</summary><p>${esc(f.a)}</p></details>`).join('');
-
-  el.tickerTrack.innerHTML = (TICKER.join(' &nbsp;&bull;&nbsp; ') + ' &nbsp;&bull;&nbsp; ').repeat(2);
+  const col = ['--sky','--gold','--sky','--gold'];
+  $('#videoGrid').innerHTML = VIDEOS.map((v, i) => `<article class="vid"><div class="vid__frame"><button class="vid__play" style="--c:var(${col[i % 4]})" data-yt="${v.id}" aria-label="Play: ${esc(v.title)}"><svg viewBox="0 0 24 24"><path d="M7 4l13 8-13 8z"/></svg></button></div><h3>${esc(v.title)}</h3><p>${esc(v.desc)}</p>${v.warn ? `<p class="warn">Please note: ${esc(v.warn)}</p>` : ''}</article>`).join('');
+  $('#videoGrid').onclick = e => { const b = e.target.closest('[data-yt]'); if(b) b.parentElement.innerHTML = `<iframe src="https://www.youtube-nocookie.com/embed/${b.dataset.yt}?autoplay=1&rel=0" title="YouTube video" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>`; };
+  $('#faqList').innerHTML = FAQ.map(f => `<details><summary>${esc(f.q)}</summary><p>${esc(f.a)}</p></details>`).join('');
 }
 
-/* ============================================================
-   SETTINGS
-   ============================================================ */
+/* ---------- settings ---------- */
 function bindSettings(){
-  const map = { patrol:'setPatrol', coffee:'setCoffee', tour:'setTour', cycle:'setCycle', goal:'setGoal' };
-  Object.entries(map).forEach(([k,id]) => {
-    const inp = document.getElementById(id);
-    inp.value = S.settings[k];
-    const commit = () => {
-      let v = parseInt(inp.value, 10);
-      const min = Number(inp.min), max = Number(inp.max);
-      if(isNaN(v)) v = DEFAULTS[k];
-      v = Math.max(min, Math.min(max, v));
-      inp.value = v;
-      S.settings[k] = v;
-      if(!T.running && (k === T.mode)) setMode(T.mode);
-      paintClock(); paintProgress(); save();
-    };
+  const ids = { patrol:'setPatrol', coffee:'setCoffee', tour:'setTour', cycle:'setCycle', goal:'setGoal' }, st = S.settings;
+  const fill = () => { Object.entries(ids).forEach(([k, i]) => $('#' + i).value = st[k]); const cur = [st.patrol, st.coffee, st.tour, st.cycle].join(); $$('[data-preset]').forEach(b => b.classList.toggle('is-on', b.dataset.preset === cur)); };
+  const apply = () => { if(!T.running && T.remainMs >= T.planMs) setMode(T.mode); fill(); paintMeta(); paintProgress(); save(); };
+  Object.entries(ids).forEach(([k, i]) => {
+    const inp = $('#' + i), commit = () => { const v = parseInt(inp.value, 10); st[k] = Math.max(+inp.min, Math.min(+inp.max, isNaN(v) ? st[k] : v)); apply(); };
     inp.addEventListener('change', commit);
-    inp.addEventListener('blur', commit);
-    inp.closest('.stepper').querySelectorAll('[data-step]').forEach(b => {
-      b.addEventListener('click', () => {
-        inp.value = (parseInt(inp.value,10) || 0) + Number(b.dataset.step);
-        commit(); Audio_.play('click', .5);
-      });
-    });
+    $$('[data-step]', inp.parentElement).forEach(b => b.onclick = () => { inp.value = (parseInt(inp.value, 10) || 0) + +b.dataset.step; commit(); });
   });
-
-  $$('[data-preset]').forEach(b => b.addEventListener('click', () => {
-    const [p,c,t,n] = b.dataset.preset.split(',').map(Number);
-    Object.assign(S.settings, { patrol:p, coffee:c, tour:t, cycle:n });
-    ['setPatrol','setCoffee','setTour','setCycle'].forEach((id,i) => {
-      document.getElementById(id).value = [p,c,t,n][i];
-    });
-    if(!T.running) setMode(T.mode);
-    paintClock(); save();
-    toast('info','Preset applied', `${p} minutes on, ${c} off, ${t} long.`);
-  }));
-
-  const toggles = { setAutoBreak:'autoBreak', setAutoWork:'autoWork', setSound:'sound', setNotify:'notify', setMotion:'noMotion' };
-  Object.entries(toggles).forEach(([id,k]) => {
-    const inp = document.getElementById(id);
-    inp.checked = !!S.settings[k];
-    inp.addEventListener('change', () => {
-      S.settings[k] = inp.checked;
-      if(k === 'noMotion') document.body.classList.toggle('no-motion', inp.checked);
-      if(k === 'notify' && inp.checked) askNotify();
-      if(k === 'sound') Audio_.resume();
-      save();
-    });
+  $$('[data-preset]').forEach(b => b.onclick = () => { [st.patrol, st.coffee, st.tour, st.cycle] = b.dataset.preset.split(',').map(Number); apply(); });
+  Object.entries({ setAutoBreak:'autoBreak', setAutoWork:'autoWork', setSound:'sound', setNotify:'notify', setMotion:'noMotion' }).forEach(([i, k]) => {
+    const inp = $('#' + i); inp.checked = !!st[k];
+    inp.onchange = () => { st[k] = inp.checked; if(k === 'noMotion') document.body.classList.toggle('no-motion', st[k]); if(k === 'sound'){ Snd.wake(); Snd.arm(); } if(k === 'notify' && inp.checked && 'Notification' in window) Notification.requestPermission().then(note); save(); };
   });
-  document.body.classList.toggle('no-motion', !!S.settings.noMotion);
-
-  const vol = $('#setVol'), rep = $('#setRepeat');
-  vol.value = S.settings.vol; $('#volVal').textContent = S.settings.vol + '%';
-  rep.value = S.settings.repeat; $('#repVal').textContent = S.settings.repeat + '\u00d7';
-  vol.addEventListener('input', () => { S.settings.vol = +vol.value; $('#volVal').textContent = vol.value + '%'; save(); });
-  vol.addEventListener('change', () => Audio_.play('click'));
-  rep.addEventListener('input', () => { S.settings.repeat = +rep.value; $('#repVal').textContent = rep.value + '\u00d7'; save(); });
-
-  $('#btnTestSound').addEventListener('click', () => {
-    Audio_.resume();
-    if(S.settings.muted){ toast('info','Sound is muted','Use the speaker icon at the top right to unmute.'); return; }
-    setTimeout(() => Audio_.play('shift'), 90);
-  });
-
-  $('#btnWipe').addEventListener('click', () => {
-    if(!confirm('This erases every hour, case file, rank and task saved on this device. There is no undo.\n\nAre you sure?')) return;
-    localStorage.removeItem(KEY);
-    location.reload();
-  });
-
-  $('#btnExport').addEventListener('click', () => {
-    const blob = new Blob([JSON.stringify(S, null, 2)], { type:'application/json' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = 'precinct60-progress.json';
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-  });
-
-  updateNotifyNote();
-}
-function askNotify(){
-  if(!('Notification' in window)){ toast('info','Not available','This browser does not support desktop notifications.'); return; }
-  Notification.requestPermission().then(updateNotifyNote);
-}
-function updateNotifyNote(){
-  const n = $('#notifyNote');
-  if(!('Notification' in window)){ n.textContent = 'This browser does not support notifications.'; return; }
-  n.textContent = Notification.permission === 'granted'
-    ? 'Notifications are allowed.'
-    : (Notification.permission === 'denied'
-      ? 'Your browser is blocking notifications for this site. You can change that in the padlock menu in the address bar.'
-      : 'You will be asked for permission when you switch this on.');
+  document.body.classList.toggle('no-motion', st.noMotion); document.body.classList.toggle('is-muted', st.muted);
+  const vol = $('#setVol'), rep = $('#setRepeat'), lab = () => { $('#volVal').textContent = st.vol + '%'; $('#repVal').textContent = st.repeat; }; vol.value = st.vol; rep.value = st.repeat; lab();
+  vol.oninput = () => { st.vol = +vol.value; lab(); save(); }; vol.onchange = () => { Snd.wake(); Snd.play('click'); Snd.arm(); }; rep.oninput = () => { st.repeat = +rep.value; lab(); Snd.arm(); save(); };
+  $('#btnTestSound').onclick = () => { Snd.wake(); if(st.muted || !st.vol) return toast('Sound is off', 'Tap the speaker icon or turn the volume up.'); setTimeout(() => Snd.play('shift'), 120); };
+  $('#btnSound').onclick = () => { st.muted = !st.muted; document.body.classList.toggle('is-muted', st.muted); Snd.wake(); Snd.arm(); if(!st.muted) Snd.play('click'); save(); };
+  $('#btnWipe').onclick = () => { if(!confirm('Erase every hour, file, rank and task on this device? You cannot undo this.')) return; wiping = true; clearTimeout(saveT); localStorage.removeItem(KEY); location.reload(); };
+  $('#btnExport').onclick = () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(S, null, 2)], { type:'application/json' })); a.download = 'precinct60-progress.json'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); };
+  const note = () => { $('#notifyNote').textContent = !('Notification' in window) ? 'This browser cannot show notifications.' : Notification.permission === 'denied' ? 'Your browser is blocking notifications for this site. You can change that in the browser settings.' : ''; };
+  fill(); note();
 }
 
-function openDrawer(){ $('#drawer').hidden = false; $('#scrim').hidden = false; document.body.style.overflow='hidden'; }
-function closeDrawer(){ $('#drawer').hidden = true; $('#scrim').hidden = true; document.body.style.overflow=''; }
-
-/* ============================================================
-   ROUTING + EVENTS
-   ============================================================ */
-function go(name){
-  $$('.view').forEach(v => v.classList.toggle('is-on', v.id === 'view-' + name));
-  $$('.nav__btn').forEach(b => b.classList.toggle('is-on', b.dataset.go === name));
-  $('#nav').classList.remove('is-open');
-  if(name === 'cases') paintCases();
-  if(name === 'map'){ buildMap(); requestAnimationFrame(() => applyView()); }
-  if(name === 'compstat') paintCompstat();
-  window.scrollTo({ top:0, behavior:'smooth' });
-  history.replaceState(null, '', '#' + name);
+/* ---------- moving around ---------- */
+const VIEWS = ['duty','cases','map','academy','compstat'];
+function go(v){
+  document.body.dataset.view = v; $$('.view').forEach(x => x.classList.toggle('is-on', x.id === 'view-' + v)); $$('.nav__btn').forEach(b => { b.classList.toggle('is-on', b.dataset.go === v); });
+  if(v === 'cases') paintFiles(); if(v === 'map'){ buildMap(); view(); } if(v === 'compstat') paintStats();
+  scrollTo(0, 0); history.replaceState(null, '', '#' + v);
 }
-
-function paintAll(){
-  paintStatus(); paintProgress(); paintMemo(); paintPost();
-  if($('#view-cases').classList.contains('is-on')) paintCases();
-  if($('#view-compstat').classList.contains('is-on')) paintCompstat();
-}
-
 function wire(){
   document.addEventListener('click', e => {
-    const nav = e.target.closest('[data-go]');
-    if(nav){ e.preventDefault(); go(nav.dataset.go); }
+    const t = s => e.target.closest(s); let b;
+    if((b = t('[data-go]'))){ e.preventDefault(); return go(b.dataset.go); }
+    if(t('[data-close]') || e.target.matches('.modal,.scrim')) return hideAll();
+    if((b = t('[data-nav]'))) return openFile(current + +b.dataset.nav);
+    if((b = t('[data-case]'))) return openFile(+b.dataset.case);
+    if((b = t('.win.is-lit'))) return openFile(+b.dataset.win);
   });
-  $('#btnMenu').addEventListener('click', () => $('#nav').classList.toggle('is-open'));
-
-  $$('.mtab').forEach(b => b.addEventListener('click', () => {
-    if(T.running && !confirm('That will stop the clock and lose the time on this block. Switch anyway?')) return;
-    Audio_.resume();
-    setMode(b.dataset.mode);
-    buddySay(b.dataset.mode === 'patrol' ? 'idle' : 'break');
-  }));
-
-  $('#btnGo').addEventListener('click', () => {
-    Audio_.resume();
-    T.running ? pauseTimer() : startTimer();
-  });
-  $('#btnReset').addEventListener('click', resetTimer);
-  $('#btnSkip').addEventListener('click', () => {
-    if(!confirm('Finish this block now and move on?\n\nYou will be credited for the time already spent.')) return;
-    const spent = T.running ? (T.planMs - Math.max(0, T.endsAt - Date.now())) : (T.planMs - T.remainMs);
-    finish({ creditMs:Math.max(0, spent) });
-  });
-
-  $('#btnSettings').addEventListener('click', openDrawer);
-  $('#btnCloseDrawer').addEventListener('click', closeDrawer);
-  $('#scrim').addEventListener('click', closeDrawer);
-  $('#btnSound').addEventListener('click', () => {
-    S.settings.muted = !S.settings.muted;
-    document.body.classList.toggle('is-muted', S.settings.muted);
-    if(!S.settings.muted){ Audio_.resume(); Audio_.play('click'); }
-    save();
-  });
-  document.body.classList.toggle('is-muted', !!S.settings.muted);
-
-  /* memo book */
-  $('#memoForm').addEventListener('submit', e => {
-    e.preventDefault();
-    const txt = $('#memoInput').value.trim();
-    if(!txt) return;
-    const est = Math.max(1, Math.min(20, parseInt($('#memoEstIn').value,10) || 1));
-    const id = Date.now();
-    S.tasks.push({ id, txt, est, done_p:0, done:false });
-    if(S.activeTask == null) S.activeTask = id;
-    $('#memoInput').value = ''; $('#memoEstIn').value = 1;
-    paintMemo(); save(); Audio_.play('click');
-  });
-  el.memoList.addEventListener('click', e => {
-    const btn = e.target.closest('[data-act]');
-    if(!btn) return;
-    const id = Number(btn.closest('.memoitem').dataset.id);
-    const t = S.tasks.find(x => x.id === id);
-    if(!t) return;
-    if(btn.dataset.act === 'done') t.done = !t.done;
-    if(btn.dataset.act === 'del'){ S.tasks = S.tasks.filter(x => x.id !== id); if(S.activeTask===id) S.activeTask=null; }
-    if(btn.dataset.act === 'focus') S.activeTask = (S.activeTask === id ? null : id);
-    paintMemo(); save(); Audio_.play('click', .6);
-  });
-  $('#btnClearDone').addEventListener('click', () => {
-    S.tasks = S.tasks.filter(t => !t.done);
-    paintMemo(); save();
-  });
-
-  /* cases */
-  el.caseGrid.addEventListener('click', e => {
-    const f = e.target.closest('[data-case]');
-    if(f) openCase(Number(f.dataset.case));
-  });
-  $('#caseSearch').addEventListener('input', e => { caseFilter.q = e.target.value; paintCases(); });
-  $('#eraChips').addEventListener('click', e => {
-    const c = e.target.closest('[data-era]');
-    if(!c) return;
-    caseFilter.era = c.dataset.era;
-    $$('#eraChips .chip').forEach(x => x.classList.toggle('is-on', x === c));
-    paintCases();
-  });
-  $('#caseModal').addEventListener('click', e => { if(e.target.id === 'caseModal') closeCase(); });
-
-  /* map */
-  $('#precSearch').addEventListener('input', paintPrecList);
-  el.precList.addEventListener('click', e => {
-    const r = e.target.closest('[data-code]');
-    if(r) selectPrecinct(r.dataset.code);
-  });
-  $('#btnMapReset').addEventListener('click', () => {
-    Object.assign(view, view.base);
-    applyView();
-  });
-
-  /* academy tabs */
-  $('#acadTabs').addEventListener('click', e => {
-    const b = e.target.closest('[data-acad]');
-    if(!b) return;
-    $$('.acadtab').forEach(x => x.classList.toggle('is-on', x === b));
-    $$('.acadpane').forEach(p => p.classList.toggle('is-on', p.id === 'acad-' + b.dataset.acad));
-  });
-
-  $('#buddyMore').addEventListener('click', () => { buddySay(); Audio_.play('click', .5); });
-
-  /* keyboard */
+  $$('.mtab').forEach(b => b.onclick = () => { if(b.dataset.mode === T.mode) return; if((T.running || T.remainMs < T.planMs) && !confirm('Change now? The time on this round will not be counted.')) return; Snd.cancel(); setMode(b.dataset.mode); say(T.mode === 'patrol' ? 'idle' : 'break'); });
+  $('#btnGo').onclick = () => T.running ? pause() : start();
+  $('#btnReset').onclick = () => { if(T.remainMs < T.planMs || T.running) if(!confirm('Start this round again from the beginning?')) return; reset(); };
+  $('#btnSkip').onclick = () => { const spent = T.planMs - left(); if(T.mode === 'patrol' && spent > 60000 && !confirm(`Finish early? Your ${plural(Math.floor(spent/60000), 'minute')} will be counted.`)) return; finish({ skip:true, spent }); };
+  $('#btnSettings').onclick = () => { opener = document.activeElement; $('#drawer').hidden = $('#scrim').hidden = false; document.body.style.overflow = 'hidden'; $('#btnCloseDrawer').focus(); }; $('#btnCloseDrawer').onclick = hideAll;
+  $('#buddyMore').onclick = () => { say(); cheer(); };
+  $('#memoForm').onsubmit = e => { e.preventDefault(); const i = $('#memoInput'), txt = i.value.trim(); if(!txt) return i.focus(); const id = Date.now(); S.tasks.push({ id, txt, est:Math.max(1, Math.min(20, parseInt($('#memoEstIn').value, 10) || 1)), done_p:0, done:false }); if(S.activeTask == null) S.activeTask = id; i.value = ''; $('#memoEstIn').value = 1; paintMemo(); save(); };
+  $('#memoList').onclick = e => { const b = e.target.closest('[data-act]'); if(!b) return; const id = +b.closest('.task').dataset.id, t = S.tasks.find(x => x.id === id), a = b.dataset.act; if(!t) return; if(a === 'done'){ t.done = !t.done; if(t.done && S.activeTask === id) S.activeTask = null; } if(a === 'del'){ S.tasks = S.tasks.filter(x => x !== t); if(S.activeTask === id) S.activeTask = null; } if(a === 'focus'){ S.activeTask = S.activeTask === id ? null : id; t.done = false; } paintMemo(); save(); };
+  $('#btnClearDone').onclick = () => { S.tasks = S.tasks.filter(t => !t.done); paintMemo(); save(); };
+  $('#caseSearch').oninput = e => { query = e.target.value; paintFiles(); };
+  $('#eraChips').onclick = e => { const c = e.target.closest('[data-era]'); if(c){ filter = c.dataset.era; paintFiles(); } };
+  $('#chapters').onclick = e => { const c = e.target.closest('[data-chapter]'); if(c){ chapter = c.dataset.chapter; filter = 'all'; paintFiles(); } };
+  $('#precSearch').oninput = paintList; $('#precList').onclick = e => { const r = e.target.closest('[data-code]'); if(r) pick(r.dataset.code); };
+  $('#acadTabs').onclick = e => { const b = e.target.closest('[data-acad]'); if(b){ $$('#acadTabs .chip').forEach(x => x.classList.toggle('is-on', x === b)); $$('.acadpane').forEach(p => p.classList.toggle('is-on', p.id === 'acad-' + b.dataset.acad)); } };
   document.addEventListener('keydown', e => {
-    if(e.key === 'Escape'){
-      if(!$('#caseModal').hidden) closeCase();
-      else if(!$('#winModal').hidden){ $('#winModal').hidden = true; document.body.style.overflow=''; }
-      else if(!$('#drawer').hidden) closeDrawer();
-      return;
-    }
-    const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
-    if(typing) return;
-    if(e.code === 'Space'){ e.preventDefault(); T.running ? pauseTimer() : startTimer(); }
-    if(e.key === 'r' || e.key === 'R') resetTimer();
-    if(openCaseId && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')){
-      openCase(openCaseId + (e.key === 'ArrowRight' ? 1 : -1));
-    }
+    const modal = !$('#caseModal').hidden ? '#caseModal' : !$('#winModal').hidden ? '#winModal' : !$('#drawer').hidden ? '#drawer' : null;
+    if(e.key === 'Escape' && modal) return hideAll();
+    if(e.key === 'Tab' && modal){ const f = $$('button:not(:disabled),a[href],input', $(modal)), a = f[0], z = f[f.length-1]; if(e.shiftKey && (document.activeElement === a || !$(modal).contains(document.activeElement))){ e.preventDefault(); z.focus(); } else if(!e.shiftKey && document.activeElement === z){ e.preventDefault(); a.focus(); } return; }
+    if(current && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) return openFile(current + (e.key === 'ArrowRight' ? 1 : -1));
+    if(e.code === 'Space' && !modal && document.body.dataset.view === 'duty' && !/^(INPUT|BUTTON|A|TEXTAREA|SUMMARY)$/.test(document.activeElement.tagName)){ e.preventDefault(); T.running ? pause() : start(); }
   });
-
-  window.addEventListener('beforeunload', () => {
-    try{
-      S.timer = { mode:T.mode, running:T.running, endsAt:T.endsAt, remainMs:T.remainMs, planMs:T.planMs };
-      localStorage.setItem(KEY, JSON.stringify(S));
-    }catch(e){}
-  });
+  const wake = () => { if(document.hidden) return; tick(); if(T.running){ Snd.wake(); Snd.arm(); } else paintProgress(); };
+  document.addEventListener('visibilitychange', () => document.hidden ? persist() : wake()); addEventListener('focus', wake); addEventListener('pageshow', wake);
+  addEventListener('pagehide', persist); addEventListener('beforeunload', persist);
+  document.addEventListener('pointerdown', () => { if(T.running) Snd.wake(); });
+  let small = innerWidth <= 820; addEventListener('resize', () => { if(small !== (innerWidth <= 820)){ small = !small; buildSkyline(); } if(mapReady) view(); });
 }
 
-/* ============================================================
-   BOOT
-   ============================================================ */
-function boot(){
-  cacheEls();
-  load();
-  wire();
-  bindSettings();
-  buildAcademy();
-  paintAll();
-  restoreTimer();
-  buddySay('idle');
-  if(!S.post) assignPost(); else paintPost();
-
-  const hash = (location.hash || '#duty').slice(1);
-  if(['duty','cases','map','academy','compstat'].includes(hash)) go(hash);
-
-  /* A slow heartbeat catches the rare case where both the worker and the
-     interval get frozen — a laptop lid closing, for instance. */
-  setInterval(tick, 1000);
-  setInterval(() => { if(!T.running) paintProgress(); }, 60000);
-}
-
-document.readyState === 'loading'
-  ? document.addEventListener('DOMContentLoaded', boot)
-  : boot();
-
+load(); wire(); bindSettings(); buildAcademy(); buildSkyline(); silhouettes();
+if(!PRECINCTS.some(p => p.code === S.post)) S.post = PRECINCTS[Math.floor(Math.random()*PRECINCTS.length)].code;
+paintAll(); say('idle');
+const h0 = location.hash.slice(1); if(VIEWS.includes(h0) && h0 !== 'duty') go(h0);
+if(open_() >= HALF) chapter = 'finest';
+restore();
+if(!S.ch2){ S.ch2 = true; if(open_() > HALF) setTimeout(() => toast('Welcome back', `Your extra hours just opened ${plural(open_() - HALF, 'new file')} in The Finest.`), 1200); save(); }
+setInterval(tick, 1000);
 })();
